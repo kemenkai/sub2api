@@ -18,6 +18,8 @@
 > ```bash
 > make build && ./backend/bin/sub2api   # 构建并运行，打开 http://localhost:8080
 > ```
+>
+> **分支说明**：`sqlite-local`（默认分支）= SQLite 本地版；`main` = 上游原版（PostgreSQL + Redis + Docker），仅用于同步上游更新。
 
 [English](README.md) | 中文 | [日本語](README_JA.md)
 

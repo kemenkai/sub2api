@@ -18,6 +18,8 @@
 > ```bash
 > make build && ./backend/bin/sub2api   # build & run, open http://localhost:8080
 > ```
+>
+> **Branches**: `sqlite-local` (default) = SQLite local edition; `main` = upstream edition (PostgreSQL + Redis + Docker), kept for syncing upstream updates.
 
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
