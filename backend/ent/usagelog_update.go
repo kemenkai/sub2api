@@ -808,6 +808,47 @@ func (_u *UsageLogUpdate) SetNillableOpenaiWsMode(v *bool) *UsageLogUpdate {
 	return _u
 }
 
+// SetRequestType sets the "request_type" field.
+func (_u *UsageLogUpdate) SetRequestType(v int8) *UsageLogUpdate {
+	_u.mutation.ResetRequestType()
+	_u.mutation.SetRequestType(v)
+	return _u
+}
+
+// SetNillableRequestType sets the "request_type" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableRequestType(v *int8) *UsageLogUpdate {
+	if v != nil {
+		_u.SetRequestType(*v)
+	}
+	return _u
+}
+
+// AddRequestType adds value to the "request_type" field.
+func (_u *UsageLogUpdate) AddRequestType(v int8) *UsageLogUpdate {
+	_u.mutation.AddRequestType(v)
+	return _u
+}
+
+// SetServiceTier sets the "service_tier" field.
+func (_u *UsageLogUpdate) SetServiceTier(v string) *UsageLogUpdate {
+	_u.mutation.SetServiceTier(v)
+	return _u
+}
+
+// SetNillableServiceTier sets the "service_tier" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableServiceTier(v *string) *UsageLogUpdate {
+	if v != nil {
+		_u.SetServiceTier(*v)
+	}
+	return _u
+}
+
+// ClearServiceTier clears the value of the "service_tier" field.
+func (_u *UsageLogUpdate) ClearServiceTier() *UsageLogUpdate {
+	_u.mutation.ClearServiceTier()
+	return _u
+}
+
 // SetReasoningEffort sets the "reasoning_effort" field.
 func (_u *UsageLogUpdate) SetReasoningEffort(v string) *UsageLogUpdate {
 	_u.mutation.SetReasoningEffort(v)
@@ -1296,6 +1337,11 @@ func (_u *UsageLogUpdate) check() error {
 			return &ValidationError{Name: "upstream_endpoint", err: fmt.Errorf(`ent: validator failed for field "UsageLog.upstream_endpoint": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ServiceTier(); ok {
+		if err := usagelog.ServiceTierValidator(v); err != nil {
+			return &ValidationError{Name: "service_tier", err: fmt.Errorf(`ent: validator failed for field "UsageLog.service_tier": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.ReasoningEffort(); ok {
 		if err := usagelog.ReasoningEffortValidator(v); err != nil {
 			return &ValidationError{Name: "reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.reasoning_effort": %w`, err)}
@@ -1560,6 +1606,18 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.OpenaiWsMode(); ok {
 		_spec.SetField(usagelog.FieldOpenaiWsMode, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.RequestType(); ok {
+		_spec.SetField(usagelog.FieldRequestType, field.TypeInt8, value)
+	}
+	if value, ok := _u.mutation.AddedRequestType(); ok {
+		_spec.AddField(usagelog.FieldRequestType, field.TypeInt8, value)
+	}
+	if value, ok := _u.mutation.ServiceTier(); ok {
+		_spec.SetField(usagelog.FieldServiceTier, field.TypeString, value)
+	}
+	if _u.mutation.ServiceTierCleared() {
+		_spec.ClearField(usagelog.FieldServiceTier, field.TypeString)
 	}
 	if value, ok := _u.mutation.ReasoningEffort(); ok {
 		_spec.SetField(usagelog.FieldReasoningEffort, field.TypeString, value)
@@ -2607,6 +2665,47 @@ func (_u *UsageLogUpdateOne) SetNillableOpenaiWsMode(v *bool) *UsageLogUpdateOne
 	return _u
 }
 
+// SetRequestType sets the "request_type" field.
+func (_u *UsageLogUpdateOne) SetRequestType(v int8) *UsageLogUpdateOne {
+	_u.mutation.ResetRequestType()
+	_u.mutation.SetRequestType(v)
+	return _u
+}
+
+// SetNillableRequestType sets the "request_type" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableRequestType(v *int8) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetRequestType(*v)
+	}
+	return _u
+}
+
+// AddRequestType adds value to the "request_type" field.
+func (_u *UsageLogUpdateOne) AddRequestType(v int8) *UsageLogUpdateOne {
+	_u.mutation.AddRequestType(v)
+	return _u
+}
+
+// SetServiceTier sets the "service_tier" field.
+func (_u *UsageLogUpdateOne) SetServiceTier(v string) *UsageLogUpdateOne {
+	_u.mutation.SetServiceTier(v)
+	return _u
+}
+
+// SetNillableServiceTier sets the "service_tier" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableServiceTier(v *string) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetServiceTier(*v)
+	}
+	return _u
+}
+
+// ClearServiceTier clears the value of the "service_tier" field.
+func (_u *UsageLogUpdateOne) ClearServiceTier() *UsageLogUpdateOne {
+	_u.mutation.ClearServiceTier()
+	return _u
+}
+
 // SetReasoningEffort sets the "reasoning_effort" field.
 func (_u *UsageLogUpdateOne) SetReasoningEffort(v string) *UsageLogUpdateOne {
 	_u.mutation.SetReasoningEffort(v)
@@ -3108,6 +3207,11 @@ func (_u *UsageLogUpdateOne) check() error {
 			return &ValidationError{Name: "upstream_endpoint", err: fmt.Errorf(`ent: validator failed for field "UsageLog.upstream_endpoint": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.ServiceTier(); ok {
+		if err := usagelog.ServiceTierValidator(v); err != nil {
+			return &ValidationError{Name: "service_tier", err: fmt.Errorf(`ent: validator failed for field "UsageLog.service_tier": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.ReasoningEffort(); ok {
 		if err := usagelog.ReasoningEffortValidator(v); err != nil {
 			return &ValidationError{Name: "reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.reasoning_effort": %w`, err)}
@@ -3389,6 +3493,18 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.OpenaiWsMode(); ok {
 		_spec.SetField(usagelog.FieldOpenaiWsMode, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.RequestType(); ok {
+		_spec.SetField(usagelog.FieldRequestType, field.TypeInt8, value)
+	}
+	if value, ok := _u.mutation.AddedRequestType(); ok {
+		_spec.AddField(usagelog.FieldRequestType, field.TypeInt8, value)
+	}
+	if value, ok := _u.mutation.ServiceTier(); ok {
+		_spec.SetField(usagelog.FieldServiceTier, field.TypeString, value)
+	}
+	if _u.mutation.ServiceTierCleared() {
+		_spec.ClearField(usagelog.FieldServiceTier, field.TypeString)
 	}
 	if value, ok := _u.mutation.ReasoningEffort(); ok {
 		_spec.SetField(usagelog.FieldReasoningEffort, field.TypeString, value)

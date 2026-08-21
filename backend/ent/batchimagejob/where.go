@@ -189,6 +189,51 @@ func SessionID(v string) predicate.BatchImageJob {
 	return predicate.BatchImageJob(sql.FieldEQ(FieldSessionID, v))
 }
 
+// BaseUnitPrice applies equality check predicate on the "base_unit_price" field. It's identical to BaseUnitPriceEQ.
+func BaseUnitPrice(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBaseUnitPrice, v))
+}
+
+// GroupRateMultiplier applies equality check predicate on the "group_rate_multiplier" field. It's identical to GroupRateMultiplierEQ.
+func GroupRateMultiplier(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldGroupRateMultiplier, v))
+}
+
+// AccountRateMultiplier applies equality check predicate on the "account_rate_multiplier" field. It's identical to AccountRateMultiplierEQ.
+func AccountRateMultiplier(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldAccountRateMultiplier, v))
+}
+
+// BatchDiscountMultiplier applies equality check predicate on the "batch_discount_multiplier" field. It's identical to BatchDiscountMultiplierEQ.
+func BatchDiscountMultiplier(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBatchDiscountMultiplier, v))
+}
+
+// HoldMultiplier applies equality check predicate on the "hold_multiplier" field. It's identical to HoldMultiplierEQ.
+func HoldMultiplier(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldHoldMultiplier, v))
+}
+
+// BillableUnitPrice applies equality check predicate on the "billable_unit_price" field. It's identical to BillableUnitPriceEQ.
+func BillableUnitPrice(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBillableUnitPrice, v))
+}
+
+// HoldUnitPrice applies equality check predicate on the "hold_unit_price" field. It's identical to HoldUnitPriceEQ.
+func HoldUnitPrice(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldHoldUnitPrice, v))
+}
+
+// PricingSnapshotVersion applies equality check predicate on the "pricing_snapshot_version" field. It's identical to PricingSnapshotVersionEQ.
+func PricingSnapshotVersion(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldPricingSnapshotVersion, v))
+}
+
+// ParentBatchID applies equality check predicate on the "parent_batch_id" field. It's identical to ParentBatchIDEQ.
+func ParentBatchID(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldParentBatchID, v))
+}
+
 // Version applies equality check predicate on the "version" field. It's identical to VersionEQ.
 func Version(v int) predicate.BatchImageJob {
 	return predicate.BatchImageJob(sql.FieldEQ(FieldVersion, v))
@@ -1877,6 +1922,401 @@ func SessionIDEqualFold(v string) predicate.BatchImageJob {
 // SessionIDContainsFold applies the ContainsFold predicate on the "session_id" field.
 func SessionIDContainsFold(v string) predicate.BatchImageJob {
 	return predicate.BatchImageJob(sql.FieldContainsFold(FieldSessionID, v))
+}
+
+// BaseUnitPriceEQ applies the EQ predicate on the "base_unit_price" field.
+func BaseUnitPriceEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBaseUnitPrice, v))
+}
+
+// BaseUnitPriceNEQ applies the NEQ predicate on the "base_unit_price" field.
+func BaseUnitPriceNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldBaseUnitPrice, v))
+}
+
+// BaseUnitPriceIn applies the In predicate on the "base_unit_price" field.
+func BaseUnitPriceIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldBaseUnitPrice, vs...))
+}
+
+// BaseUnitPriceNotIn applies the NotIn predicate on the "base_unit_price" field.
+func BaseUnitPriceNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldBaseUnitPrice, vs...))
+}
+
+// BaseUnitPriceGT applies the GT predicate on the "base_unit_price" field.
+func BaseUnitPriceGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldBaseUnitPrice, v))
+}
+
+// BaseUnitPriceGTE applies the GTE predicate on the "base_unit_price" field.
+func BaseUnitPriceGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldBaseUnitPrice, v))
+}
+
+// BaseUnitPriceLT applies the LT predicate on the "base_unit_price" field.
+func BaseUnitPriceLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldBaseUnitPrice, v))
+}
+
+// BaseUnitPriceLTE applies the LTE predicate on the "base_unit_price" field.
+func BaseUnitPriceLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldBaseUnitPrice, v))
+}
+
+// GroupRateMultiplierEQ applies the EQ predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldGroupRateMultiplier, v))
+}
+
+// GroupRateMultiplierNEQ applies the NEQ predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldGroupRateMultiplier, v))
+}
+
+// GroupRateMultiplierIn applies the In predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldGroupRateMultiplier, vs...))
+}
+
+// GroupRateMultiplierNotIn applies the NotIn predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldGroupRateMultiplier, vs...))
+}
+
+// GroupRateMultiplierGT applies the GT predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldGroupRateMultiplier, v))
+}
+
+// GroupRateMultiplierGTE applies the GTE predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldGroupRateMultiplier, v))
+}
+
+// GroupRateMultiplierLT applies the LT predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldGroupRateMultiplier, v))
+}
+
+// GroupRateMultiplierLTE applies the LTE predicate on the "group_rate_multiplier" field.
+func GroupRateMultiplierLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldGroupRateMultiplier, v))
+}
+
+// AccountRateMultiplierEQ applies the EQ predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldAccountRateMultiplier, v))
+}
+
+// AccountRateMultiplierNEQ applies the NEQ predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldAccountRateMultiplier, v))
+}
+
+// AccountRateMultiplierIn applies the In predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldAccountRateMultiplier, vs...))
+}
+
+// AccountRateMultiplierNotIn applies the NotIn predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldAccountRateMultiplier, vs...))
+}
+
+// AccountRateMultiplierGT applies the GT predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldAccountRateMultiplier, v))
+}
+
+// AccountRateMultiplierGTE applies the GTE predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldAccountRateMultiplier, v))
+}
+
+// AccountRateMultiplierLT applies the LT predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldAccountRateMultiplier, v))
+}
+
+// AccountRateMultiplierLTE applies the LTE predicate on the "account_rate_multiplier" field.
+func AccountRateMultiplierLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldAccountRateMultiplier, v))
+}
+
+// BatchDiscountMultiplierEQ applies the EQ predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBatchDiscountMultiplier, v))
+}
+
+// BatchDiscountMultiplierNEQ applies the NEQ predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldBatchDiscountMultiplier, v))
+}
+
+// BatchDiscountMultiplierIn applies the In predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldBatchDiscountMultiplier, vs...))
+}
+
+// BatchDiscountMultiplierNotIn applies the NotIn predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldBatchDiscountMultiplier, vs...))
+}
+
+// BatchDiscountMultiplierGT applies the GT predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldBatchDiscountMultiplier, v))
+}
+
+// BatchDiscountMultiplierGTE applies the GTE predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldBatchDiscountMultiplier, v))
+}
+
+// BatchDiscountMultiplierLT applies the LT predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldBatchDiscountMultiplier, v))
+}
+
+// BatchDiscountMultiplierLTE applies the LTE predicate on the "batch_discount_multiplier" field.
+func BatchDiscountMultiplierLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldBatchDiscountMultiplier, v))
+}
+
+// HoldMultiplierEQ applies the EQ predicate on the "hold_multiplier" field.
+func HoldMultiplierEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldHoldMultiplier, v))
+}
+
+// HoldMultiplierNEQ applies the NEQ predicate on the "hold_multiplier" field.
+func HoldMultiplierNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldHoldMultiplier, v))
+}
+
+// HoldMultiplierIn applies the In predicate on the "hold_multiplier" field.
+func HoldMultiplierIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldHoldMultiplier, vs...))
+}
+
+// HoldMultiplierNotIn applies the NotIn predicate on the "hold_multiplier" field.
+func HoldMultiplierNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldHoldMultiplier, vs...))
+}
+
+// HoldMultiplierGT applies the GT predicate on the "hold_multiplier" field.
+func HoldMultiplierGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldHoldMultiplier, v))
+}
+
+// HoldMultiplierGTE applies the GTE predicate on the "hold_multiplier" field.
+func HoldMultiplierGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldHoldMultiplier, v))
+}
+
+// HoldMultiplierLT applies the LT predicate on the "hold_multiplier" field.
+func HoldMultiplierLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldHoldMultiplier, v))
+}
+
+// HoldMultiplierLTE applies the LTE predicate on the "hold_multiplier" field.
+func HoldMultiplierLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldHoldMultiplier, v))
+}
+
+// BillableUnitPriceEQ applies the EQ predicate on the "billable_unit_price" field.
+func BillableUnitPriceEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldBillableUnitPrice, v))
+}
+
+// BillableUnitPriceNEQ applies the NEQ predicate on the "billable_unit_price" field.
+func BillableUnitPriceNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldBillableUnitPrice, v))
+}
+
+// BillableUnitPriceIn applies the In predicate on the "billable_unit_price" field.
+func BillableUnitPriceIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldBillableUnitPrice, vs...))
+}
+
+// BillableUnitPriceNotIn applies the NotIn predicate on the "billable_unit_price" field.
+func BillableUnitPriceNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldBillableUnitPrice, vs...))
+}
+
+// BillableUnitPriceGT applies the GT predicate on the "billable_unit_price" field.
+func BillableUnitPriceGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldBillableUnitPrice, v))
+}
+
+// BillableUnitPriceGTE applies the GTE predicate on the "billable_unit_price" field.
+func BillableUnitPriceGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldBillableUnitPrice, v))
+}
+
+// BillableUnitPriceLT applies the LT predicate on the "billable_unit_price" field.
+func BillableUnitPriceLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldBillableUnitPrice, v))
+}
+
+// BillableUnitPriceLTE applies the LTE predicate on the "billable_unit_price" field.
+func BillableUnitPriceLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldBillableUnitPrice, v))
+}
+
+// HoldUnitPriceEQ applies the EQ predicate on the "hold_unit_price" field.
+func HoldUnitPriceEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldHoldUnitPrice, v))
+}
+
+// HoldUnitPriceNEQ applies the NEQ predicate on the "hold_unit_price" field.
+func HoldUnitPriceNEQ(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldHoldUnitPrice, v))
+}
+
+// HoldUnitPriceIn applies the In predicate on the "hold_unit_price" field.
+func HoldUnitPriceIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldHoldUnitPrice, vs...))
+}
+
+// HoldUnitPriceNotIn applies the NotIn predicate on the "hold_unit_price" field.
+func HoldUnitPriceNotIn(vs ...float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldHoldUnitPrice, vs...))
+}
+
+// HoldUnitPriceGT applies the GT predicate on the "hold_unit_price" field.
+func HoldUnitPriceGT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldHoldUnitPrice, v))
+}
+
+// HoldUnitPriceGTE applies the GTE predicate on the "hold_unit_price" field.
+func HoldUnitPriceGTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldHoldUnitPrice, v))
+}
+
+// HoldUnitPriceLT applies the LT predicate on the "hold_unit_price" field.
+func HoldUnitPriceLT(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldHoldUnitPrice, v))
+}
+
+// HoldUnitPriceLTE applies the LTE predicate on the "hold_unit_price" field.
+func HoldUnitPriceLTE(v float64) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldHoldUnitPrice, v))
+}
+
+// PricingSnapshotVersionEQ applies the EQ predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionEQ(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldPricingSnapshotVersion, v))
+}
+
+// PricingSnapshotVersionNEQ applies the NEQ predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionNEQ(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldPricingSnapshotVersion, v))
+}
+
+// PricingSnapshotVersionIn applies the In predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionIn(vs ...int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldPricingSnapshotVersion, vs...))
+}
+
+// PricingSnapshotVersionNotIn applies the NotIn predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionNotIn(vs ...int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldPricingSnapshotVersion, vs...))
+}
+
+// PricingSnapshotVersionGT applies the GT predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionGT(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldPricingSnapshotVersion, v))
+}
+
+// PricingSnapshotVersionGTE applies the GTE predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionGTE(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldPricingSnapshotVersion, v))
+}
+
+// PricingSnapshotVersionLT applies the LT predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionLT(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldPricingSnapshotVersion, v))
+}
+
+// PricingSnapshotVersionLTE applies the LTE predicate on the "pricing_snapshot_version" field.
+func PricingSnapshotVersionLTE(v int) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldPricingSnapshotVersion, v))
+}
+
+// ParentBatchIDEQ applies the EQ predicate on the "parent_batch_id" field.
+func ParentBatchIDEQ(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEQ(FieldParentBatchID, v))
+}
+
+// ParentBatchIDNEQ applies the NEQ predicate on the "parent_batch_id" field.
+func ParentBatchIDNEQ(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNEQ(FieldParentBatchID, v))
+}
+
+// ParentBatchIDIn applies the In predicate on the "parent_batch_id" field.
+func ParentBatchIDIn(vs ...string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIn(FieldParentBatchID, vs...))
+}
+
+// ParentBatchIDNotIn applies the NotIn predicate on the "parent_batch_id" field.
+func ParentBatchIDNotIn(vs ...string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotIn(FieldParentBatchID, vs...))
+}
+
+// ParentBatchIDGT applies the GT predicate on the "parent_batch_id" field.
+func ParentBatchIDGT(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGT(FieldParentBatchID, v))
+}
+
+// ParentBatchIDGTE applies the GTE predicate on the "parent_batch_id" field.
+func ParentBatchIDGTE(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldGTE(FieldParentBatchID, v))
+}
+
+// ParentBatchIDLT applies the LT predicate on the "parent_batch_id" field.
+func ParentBatchIDLT(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLT(FieldParentBatchID, v))
+}
+
+// ParentBatchIDLTE applies the LTE predicate on the "parent_batch_id" field.
+func ParentBatchIDLTE(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldLTE(FieldParentBatchID, v))
+}
+
+// ParentBatchIDContains applies the Contains predicate on the "parent_batch_id" field.
+func ParentBatchIDContains(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldContains(FieldParentBatchID, v))
+}
+
+// ParentBatchIDHasPrefix applies the HasPrefix predicate on the "parent_batch_id" field.
+func ParentBatchIDHasPrefix(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldHasPrefix(FieldParentBatchID, v))
+}
+
+// ParentBatchIDHasSuffix applies the HasSuffix predicate on the "parent_batch_id" field.
+func ParentBatchIDHasSuffix(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldHasSuffix(FieldParentBatchID, v))
+}
+
+// ParentBatchIDIsNil applies the IsNil predicate on the "parent_batch_id" field.
+func ParentBatchIDIsNil() predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldIsNull(FieldParentBatchID))
+}
+
+// ParentBatchIDNotNil applies the NotNil predicate on the "parent_batch_id" field.
+func ParentBatchIDNotNil() predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldNotNull(FieldParentBatchID))
+}
+
+// ParentBatchIDEqualFold applies the EqualFold predicate on the "parent_batch_id" field.
+func ParentBatchIDEqualFold(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldEqualFold(FieldParentBatchID, v))
+}
+
+// ParentBatchIDContainsFold applies the ContainsFold predicate on the "parent_batch_id" field.
+func ParentBatchIDContainsFold(v string) predicate.BatchImageJob {
+	return predicate.BatchImageJob(sql.FieldContainsFold(FieldParentBatchID, v))
 }
 
 // VersionEQ applies the EQ predicate on the "version" field.

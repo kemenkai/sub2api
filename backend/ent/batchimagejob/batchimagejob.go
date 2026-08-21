@@ -67,6 +67,24 @@ const (
 	FieldRetryCount = "retry_count"
 	// FieldSessionID holds the string denoting the session_id field in the database.
 	FieldSessionID = "session_id"
+	// FieldBaseUnitPrice holds the string denoting the base_unit_price field in the database.
+	FieldBaseUnitPrice = "base_unit_price"
+	// FieldGroupRateMultiplier holds the string denoting the group_rate_multiplier field in the database.
+	FieldGroupRateMultiplier = "group_rate_multiplier"
+	// FieldAccountRateMultiplier holds the string denoting the account_rate_multiplier field in the database.
+	FieldAccountRateMultiplier = "account_rate_multiplier"
+	// FieldBatchDiscountMultiplier holds the string denoting the batch_discount_multiplier field in the database.
+	FieldBatchDiscountMultiplier = "batch_discount_multiplier"
+	// FieldHoldMultiplier holds the string denoting the hold_multiplier field in the database.
+	FieldHoldMultiplier = "hold_multiplier"
+	// FieldBillableUnitPrice holds the string denoting the billable_unit_price field in the database.
+	FieldBillableUnitPrice = "billable_unit_price"
+	// FieldHoldUnitPrice holds the string denoting the hold_unit_price field in the database.
+	FieldHoldUnitPrice = "hold_unit_price"
+	// FieldPricingSnapshotVersion holds the string denoting the pricing_snapshot_version field in the database.
+	FieldPricingSnapshotVersion = "pricing_snapshot_version"
+	// FieldParentBatchID holds the string denoting the parent_batch_id field in the database.
+	FieldParentBatchID = "parent_batch_id"
 	// FieldVersion holds the string denoting the version field in the database.
 	FieldVersion = "version"
 	// FieldOutputExpiresAt holds the string denoting the output_expires_at field in the database.
@@ -129,6 +147,15 @@ var Columns = []string{
 	FieldManifestHash,
 	FieldRetryCount,
 	FieldSessionID,
+	FieldBaseUnitPrice,
+	FieldGroupRateMultiplier,
+	FieldAccountRateMultiplier,
+	FieldBatchDiscountMultiplier,
+	FieldHoldMultiplier,
+	FieldBillableUnitPrice,
+	FieldHoldUnitPrice,
+	FieldPricingSnapshotVersion,
+	FieldParentBatchID,
 	FieldVersion,
 	FieldOutputExpiresAt,
 	FieldInputDeletedAt,
@@ -204,6 +231,24 @@ var (
 	DefaultRetryCount int
 	// SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
 	SessionIDValidator func(string) error
+	// DefaultBaseUnitPrice holds the default value on creation for the "base_unit_price" field.
+	DefaultBaseUnitPrice float64
+	// DefaultGroupRateMultiplier holds the default value on creation for the "group_rate_multiplier" field.
+	DefaultGroupRateMultiplier float64
+	// DefaultAccountRateMultiplier holds the default value on creation for the "account_rate_multiplier" field.
+	DefaultAccountRateMultiplier float64
+	// DefaultBatchDiscountMultiplier holds the default value on creation for the "batch_discount_multiplier" field.
+	DefaultBatchDiscountMultiplier float64
+	// DefaultHoldMultiplier holds the default value on creation for the "hold_multiplier" field.
+	DefaultHoldMultiplier float64
+	// DefaultBillableUnitPrice holds the default value on creation for the "billable_unit_price" field.
+	DefaultBillableUnitPrice float64
+	// DefaultHoldUnitPrice holds the default value on creation for the "hold_unit_price" field.
+	DefaultHoldUnitPrice float64
+	// DefaultPricingSnapshotVersion holds the default value on creation for the "pricing_snapshot_version" field.
+	DefaultPricingSnapshotVersion int
+	// ParentBatchIDValidator is a validator for the "parent_batch_id" field. It is called by the builders before save.
+	ParentBatchIDValidator func(string) error
 	// DefaultVersion holds the default value on creation for the "version" field.
 	DefaultVersion int
 	// LastErrorCodeValidator is a validator for the "last_error_code" field. It is called by the builders before save.
@@ -357,6 +402,51 @@ func ByRetryCount(opts ...sql.OrderTermOption) OrderOption {
 // BySessionID orders the results by the session_id field.
 func BySessionID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSessionID, opts...).ToFunc()
+}
+
+// ByBaseUnitPrice orders the results by the base_unit_price field.
+func ByBaseUnitPrice(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBaseUnitPrice, opts...).ToFunc()
+}
+
+// ByGroupRateMultiplier orders the results by the group_rate_multiplier field.
+func ByGroupRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldGroupRateMultiplier, opts...).ToFunc()
+}
+
+// ByAccountRateMultiplier orders the results by the account_rate_multiplier field.
+func ByAccountRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAccountRateMultiplier, opts...).ToFunc()
+}
+
+// ByBatchDiscountMultiplier orders the results by the batch_discount_multiplier field.
+func ByBatchDiscountMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBatchDiscountMultiplier, opts...).ToFunc()
+}
+
+// ByHoldMultiplier orders the results by the hold_multiplier field.
+func ByHoldMultiplier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldMultiplier, opts...).ToFunc()
+}
+
+// ByBillableUnitPrice orders the results by the billable_unit_price field.
+func ByBillableUnitPrice(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBillableUnitPrice, opts...).ToFunc()
+}
+
+// ByHoldUnitPrice orders the results by the hold_unit_price field.
+func ByHoldUnitPrice(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldUnitPrice, opts...).ToFunc()
+}
+
+// ByPricingSnapshotVersion orders the results by the pricing_snapshot_version field.
+func ByPricingSnapshotVersion(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPricingSnapshotVersion, opts...).ToFunc()
+}
+
+// ByParentBatchID orders the results by the parent_batch_id field.
+func ByParentBatchID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldParentBatchID, opts...).ToFunc()
 }
 
 // ByVersion orders the results by the version field.

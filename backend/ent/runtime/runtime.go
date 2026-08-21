@@ -588,20 +588,56 @@ func init() {
 	batchimagejobDescSessionID := batchimagejobFields[26].Descriptor()
 	// batchimagejob.SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
 	batchimagejob.SessionIDValidator = batchimagejobDescSessionID.Validators[0].(func(string) error)
+	// batchimagejobDescBaseUnitPrice is the schema descriptor for base_unit_price field.
+	batchimagejobDescBaseUnitPrice := batchimagejobFields[27].Descriptor()
+	// batchimagejob.DefaultBaseUnitPrice holds the default value on creation for the base_unit_price field.
+	batchimagejob.DefaultBaseUnitPrice = batchimagejobDescBaseUnitPrice.Default.(float64)
+	// batchimagejobDescGroupRateMultiplier is the schema descriptor for group_rate_multiplier field.
+	batchimagejobDescGroupRateMultiplier := batchimagejobFields[28].Descriptor()
+	// batchimagejob.DefaultGroupRateMultiplier holds the default value on creation for the group_rate_multiplier field.
+	batchimagejob.DefaultGroupRateMultiplier = batchimagejobDescGroupRateMultiplier.Default.(float64)
+	// batchimagejobDescAccountRateMultiplier is the schema descriptor for account_rate_multiplier field.
+	batchimagejobDescAccountRateMultiplier := batchimagejobFields[29].Descriptor()
+	// batchimagejob.DefaultAccountRateMultiplier holds the default value on creation for the account_rate_multiplier field.
+	batchimagejob.DefaultAccountRateMultiplier = batchimagejobDescAccountRateMultiplier.Default.(float64)
+	// batchimagejobDescBatchDiscountMultiplier is the schema descriptor for batch_discount_multiplier field.
+	batchimagejobDescBatchDiscountMultiplier := batchimagejobFields[30].Descriptor()
+	// batchimagejob.DefaultBatchDiscountMultiplier holds the default value on creation for the batch_discount_multiplier field.
+	batchimagejob.DefaultBatchDiscountMultiplier = batchimagejobDescBatchDiscountMultiplier.Default.(float64)
+	// batchimagejobDescHoldMultiplier is the schema descriptor for hold_multiplier field.
+	batchimagejobDescHoldMultiplier := batchimagejobFields[31].Descriptor()
+	// batchimagejob.DefaultHoldMultiplier holds the default value on creation for the hold_multiplier field.
+	batchimagejob.DefaultHoldMultiplier = batchimagejobDescHoldMultiplier.Default.(float64)
+	// batchimagejobDescBillableUnitPrice is the schema descriptor for billable_unit_price field.
+	batchimagejobDescBillableUnitPrice := batchimagejobFields[32].Descriptor()
+	// batchimagejob.DefaultBillableUnitPrice holds the default value on creation for the billable_unit_price field.
+	batchimagejob.DefaultBillableUnitPrice = batchimagejobDescBillableUnitPrice.Default.(float64)
+	// batchimagejobDescHoldUnitPrice is the schema descriptor for hold_unit_price field.
+	batchimagejobDescHoldUnitPrice := batchimagejobFields[33].Descriptor()
+	// batchimagejob.DefaultHoldUnitPrice holds the default value on creation for the hold_unit_price field.
+	batchimagejob.DefaultHoldUnitPrice = batchimagejobDescHoldUnitPrice.Default.(float64)
+	// batchimagejobDescPricingSnapshotVersion is the schema descriptor for pricing_snapshot_version field.
+	batchimagejobDescPricingSnapshotVersion := batchimagejobFields[34].Descriptor()
+	// batchimagejob.DefaultPricingSnapshotVersion holds the default value on creation for the pricing_snapshot_version field.
+	batchimagejob.DefaultPricingSnapshotVersion = batchimagejobDescPricingSnapshotVersion.Default.(int)
+	// batchimagejobDescParentBatchID is the schema descriptor for parent_batch_id field.
+	batchimagejobDescParentBatchID := batchimagejobFields[35].Descriptor()
+	// batchimagejob.ParentBatchIDValidator is a validator for the "parent_batch_id" field. It is called by the builders before save.
+	batchimagejob.ParentBatchIDValidator = batchimagejobDescParentBatchID.Validators[0].(func(string) error)
 	// batchimagejobDescVersion is the schema descriptor for version field.
-	batchimagejobDescVersion := batchimagejobFields[27].Descriptor()
+	batchimagejobDescVersion := batchimagejobFields[36].Descriptor()
 	// batchimagejob.DefaultVersion holds the default value on creation for the version field.
 	batchimagejob.DefaultVersion = batchimagejobDescVersion.Default.(int)
 	// batchimagejobDescLastErrorCode is the schema descriptor for last_error_code field.
-	batchimagejobDescLastErrorCode := batchimagejobFields[33].Descriptor()
+	batchimagejobDescLastErrorCode := batchimagejobFields[42].Descriptor()
 	// batchimagejob.LastErrorCodeValidator is a validator for the "last_error_code" field. It is called by the builders before save.
 	batchimagejob.LastErrorCodeValidator = batchimagejobDescLastErrorCode.Validators[0].(func(string) error)
 	// batchimagejobDescCreatedAt is the schema descriptor for created_at field.
-	batchimagejobDescCreatedAt := batchimagejobFields[35].Descriptor()
+	batchimagejobDescCreatedAt := batchimagejobFields[44].Descriptor()
 	// batchimagejob.DefaultCreatedAt holds the default value on creation for the created_at field.
 	batchimagejob.DefaultCreatedAt = batchimagejobDescCreatedAt.Default.(func() time.Time)
 	// batchimagejobDescUpdatedAt is the schema descriptor for updated_at field.
-	batchimagejobDescUpdatedAt := batchimagejobFields[36].Descriptor()
+	batchimagejobDescUpdatedAt := batchimagejobFields[45].Descriptor()
 	// batchimagejob.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	batchimagejob.DefaultUpdatedAt = batchimagejobDescUpdatedAt.Default.(func() time.Time)
 	// batchimagejob.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
@@ -2102,60 +2138,68 @@ func init() {
 	usagelogDescOpenaiWsMode := usagelogFields[38].Descriptor()
 	// usagelog.DefaultOpenaiWsMode holds the default value on creation for the openai_ws_mode field.
 	usagelog.DefaultOpenaiWsMode = usagelogDescOpenaiWsMode.Default.(bool)
+	// usagelogDescRequestType is the schema descriptor for request_type field.
+	usagelogDescRequestType := usagelogFields[39].Descriptor()
+	// usagelog.DefaultRequestType holds the default value on creation for the request_type field.
+	usagelog.DefaultRequestType = usagelogDescRequestType.Default.(int8)
+	// usagelogDescServiceTier is the schema descriptor for service_tier field.
+	usagelogDescServiceTier := usagelogFields[40].Descriptor()
+	// usagelog.ServiceTierValidator is a validator for the "service_tier" field. It is called by the builders before save.
+	usagelog.ServiceTierValidator = usagelogDescServiceTier.Validators[0].(func(string) error)
 	// usagelogDescReasoningEffort is the schema descriptor for reasoning_effort field.
-	usagelogDescReasoningEffort := usagelogFields[39].Descriptor()
+	usagelogDescReasoningEffort := usagelogFields[41].Descriptor()
 	// usagelog.ReasoningEffortValidator is a validator for the "reasoning_effort" field. It is called by the builders before save.
 	usagelog.ReasoningEffortValidator = usagelogDescReasoningEffort.Validators[0].(func(string) error)
 	// usagelogDescBillingType is the schema descriptor for billing_type field.
-	usagelogDescBillingType := usagelogFields[40].Descriptor()
+	usagelogDescBillingType := usagelogFields[42].Descriptor()
 	// usagelog.DefaultBillingType holds the default value on creation for the billing_type field.
 	usagelog.DefaultBillingType = usagelogDescBillingType.Default.(int8)
 	// usagelogDescStream is the schema descriptor for stream field.
-	usagelogDescStream := usagelogFields[41].Descriptor()
+	usagelogDescStream := usagelogFields[43].Descriptor()
 	// usagelog.DefaultStream holds the default value on creation for the stream field.
 	usagelog.DefaultStream = usagelogDescStream.Default.(bool)
 	// usagelogDescUserAgent is the schema descriptor for user_agent field.
-	usagelogDescUserAgent := usagelogFields[44].Descriptor()
+	usagelogDescUserAgent := usagelogFields[46].Descriptor()
 	// usagelog.UserAgentValidator is a validator for the "user_agent" field. It is called by the builders before save.
 	usagelog.UserAgentValidator = usagelogDescUserAgent.Validators[0].(func(string) error)
 	// usagelogDescIPAddress is the schema descriptor for ip_address field.
-	usagelogDescIPAddress := usagelogFields[45].Descriptor()
+	usagelogDescIPAddress := usagelogFields[47].Descriptor()
 	// usagelog.IPAddressValidator is a validator for the "ip_address" field. It is called by the builders before save.
 	usagelog.IPAddressValidator = usagelogDescIPAddress.Validators[0].(func(string) error)
 	// usagelogDescImageCount is the schema descriptor for image_count field.
-	usagelogDescImageCount := usagelogFields[46].Descriptor()
+	usagelogDescImageCount := usagelogFields[48].Descriptor()
 	// usagelog.DefaultImageCount holds the default value on creation for the image_count field.
 	usagelog.DefaultImageCount = usagelogDescImageCount.Default.(int)
 	// usagelogDescImageSize is the schema descriptor for image_size field.
-	usagelogDescImageSize := usagelogFields[47].Descriptor()
+	usagelogDescImageSize := usagelogFields[49].Descriptor()
 	// usagelog.ImageSizeValidator is a validator for the "image_size" field. It is called by the builders before save.
 	usagelog.ImageSizeValidator = usagelogDescImageSize.Validators[0].(func(string) error)
 	// usagelogDescImageInputSize is the schema descriptor for image_input_size field.
-	usagelogDescImageInputSize := usagelogFields[48].Descriptor()
+	usagelogDescImageInputSize := usagelogFields[50].Descriptor()
 	// usagelog.ImageInputSizeValidator is a validator for the "image_input_size" field. It is called by the builders before save.
 	usagelog.ImageInputSizeValidator = usagelogDescImageInputSize.Validators[0].(func(string) error)
 	// usagelogDescImageOutputSize is the schema descriptor for image_output_size field.
-	usagelogDescImageOutputSize := usagelogFields[49].Descriptor()
+	usagelogDescImageOutputSize := usagelogFields[51].Descriptor()
 	// usagelog.ImageOutputSizeValidator is a validator for the "image_output_size" field. It is called by the builders before save.
 	usagelog.ImageOutputSizeValidator = usagelogDescImageOutputSize.Validators[0].(func(string) error)
 	// usagelogDescImageSizeSource is the schema descriptor for image_size_source field.
-	usagelogDescImageSizeSource := usagelogFields[50].Descriptor()
+	usagelogDescImageSizeSource := usagelogFields[52].Descriptor()
 	// usagelog.ImageSizeSourceValidator is a validator for the "image_size_source" field. It is called by the builders before save.
 	usagelog.ImageSizeSourceValidator = usagelogDescImageSizeSource.Validators[0].(func(string) error)
 	// usagelogDescVideoCount is the schema descriptor for video_count field.
-	usagelogDescVideoCount := usagelogFields[52].Descriptor()
+	usagelogDescVideoCount := usagelogFields[54].Descriptor()
 	// usagelog.DefaultVideoCount holds the default value on creation for the video_count field.
 	usagelog.DefaultVideoCount = usagelogDescVideoCount.Default.(int)
 	// usagelogDescVideoResolution is the schema descriptor for video_resolution field.
-	usagelogDescVideoResolution := usagelogFields[53].Descriptor()
+	usagelogDescVideoResolution := usagelogFields[55].Descriptor()
 	// usagelog.VideoResolutionValidator is a validator for the "video_resolution" field. It is called by the builders before save.
 	usagelog.VideoResolutionValidator = usagelogDescVideoResolution.Validators[0].(func(string) error)
 	// usagelogDescCacheTTLOverridden is the schema descriptor for cache_ttl_overridden field.
-	usagelogDescCacheTTLOverridden := usagelogFields[55].Descriptor()
+	usagelogDescCacheTTLOverridden := usagelogFields[57].Descriptor()
 	// usagelog.DefaultCacheTTLOverridden holds the default value on creation for the cache_ttl_overridden field.
 	usagelog.DefaultCacheTTLOverridden = usagelogDescCacheTTLOverridden.Default.(bool)
 	// usagelogDescCreatedAt is the schema descriptor for created_at field.
-	usagelogDescCreatedAt := usagelogFields[56].Descriptor()
+	usagelogDescCreatedAt := usagelogFields[58].Descriptor()
 	// usagelog.DefaultCreatedAt holds the default value on creation for the created_at field.
 	usagelog.DefaultCreatedAt = usagelogDescCreatedAt.Default.(func() time.Time)
 	userMixin := schema.User{}.Mixin()

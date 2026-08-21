@@ -56,6 +56,17 @@ func (BatchImageJob) Fields() []ent.Field {
 		field.Int("retry_count").Default(0),
 		// session_id 来自原 PG 迁移（ALTER TABLE batch_image_jobs），运行时经原生 SQL 读写
 		field.String("session_id").MaxLen(255).Optional().Nillable(),
+		// 以下定价快照列来自原 PG 迁移 161，运行时经原生 SQL 读写
+		field.Float("base_unit_price").Default(0).SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+		field.Float("group_rate_multiplier").Default(1.0).SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}),
+		field.Float("account_rate_multiplier").Default(1.0).SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}),
+		field.Float("batch_discount_multiplier").Default(0.5).SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}),
+		field.Float("hold_multiplier").Default(0.6).SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}),
+		field.Float("billable_unit_price").Default(0).SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+		field.Float("hold_unit_price").Default(0).SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+		field.Int("pricing_snapshot_version").Default(0),
+		// parent_batch_id 来自原 PG 迁移 169（父子批任务关联）
+		field.String("parent_batch_id").MaxLen(64).Optional().Nillable(),
 		field.Int("version").Default(0),
 		field.Time("output_expires_at").Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),
 		field.Time("input_deleted_at").Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),

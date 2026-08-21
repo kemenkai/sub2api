@@ -11307,66 +11307,83 @@ func (m *BatchImageItemMutation) ResetEdge(name string) error {
 // BatchImageJobMutation represents an operation that mutates the BatchImageJob nodes in the graph.
 type BatchImageJobMutation struct {
 	config
-	op                  Op
-	typ                 string
-	id                  *int64
-	batch_id            *string
-	user_id             *int64
-	adduser_id          *int64
-	api_key_id          *int64
-	addapi_key_id       *int64
-	account_id          *int64
-	addaccount_id       *int64
-	provider            *string
-	model               *string
-	task_name           *string
-	status              *string
-	provider_job_name   *string
-	provider_input_ref  *string
-	provider_output_ref *string
-	gcs_input_uri       *string
-	gcs_output_uri      *string
-	item_count          *int
-	additem_count       *int
-	success_count       *int
-	addsuccess_count    *int
-	fail_count          *int
-	addfail_count       *int
-	cancelled_count     *int
-	addcancelled_count  *int
-	estimated_cost      *float64
-	addestimated_cost   *float64
-	hold_amount         *float64
-	addhold_amount      *float64
-	actual_cost         *float64
-	addactual_cost      *float64
-	currency            *string
-	hold_id             *string
-	idempotency_key     *string
-	request_hash        *string
-	manifest_hash       *string
-	retry_count         *int
-	addretry_count      *int
-	session_id          *string
-	version             *int
-	addversion          *int
-	output_expires_at   *time.Time
-	input_deleted_at    *time.Time
-	output_deleted_at   *time.Time
-	downloaded_at       *time.Time
-	user_deleted_at     *time.Time
-	last_error_code     *string
-	last_error_message  *string
-	created_at          *time.Time
-	updated_at          *time.Time
-	submitted_at        *time.Time
-	started_at          *time.Time
-	finished_at         *time.Time
-	settled_at          *time.Time
-	clearedFields       map[string]struct{}
-	done                bool
-	oldValue            func(context.Context) (*BatchImageJob, error)
-	predicates          []predicate.BatchImageJob
+	op                           Op
+	typ                          string
+	id                           *int64
+	batch_id                     *string
+	user_id                      *int64
+	adduser_id                   *int64
+	api_key_id                   *int64
+	addapi_key_id                *int64
+	account_id                   *int64
+	addaccount_id                *int64
+	provider                     *string
+	model                        *string
+	task_name                    *string
+	status                       *string
+	provider_job_name            *string
+	provider_input_ref           *string
+	provider_output_ref          *string
+	gcs_input_uri                *string
+	gcs_output_uri               *string
+	item_count                   *int
+	additem_count                *int
+	success_count                *int
+	addsuccess_count             *int
+	fail_count                   *int
+	addfail_count                *int
+	cancelled_count              *int
+	addcancelled_count           *int
+	estimated_cost               *float64
+	addestimated_cost            *float64
+	hold_amount                  *float64
+	addhold_amount               *float64
+	actual_cost                  *float64
+	addactual_cost               *float64
+	currency                     *string
+	hold_id                      *string
+	idempotency_key              *string
+	request_hash                 *string
+	manifest_hash                *string
+	retry_count                  *int
+	addretry_count               *int
+	session_id                   *string
+	base_unit_price              *float64
+	addbase_unit_price           *float64
+	group_rate_multiplier        *float64
+	addgroup_rate_multiplier     *float64
+	account_rate_multiplier      *float64
+	addaccount_rate_multiplier   *float64
+	batch_discount_multiplier    *float64
+	addbatch_discount_multiplier *float64
+	hold_multiplier              *float64
+	addhold_multiplier           *float64
+	billable_unit_price          *float64
+	addbillable_unit_price       *float64
+	hold_unit_price              *float64
+	addhold_unit_price           *float64
+	pricing_snapshot_version     *int
+	addpricing_snapshot_version  *int
+	parent_batch_id              *string
+	version                      *int
+	addversion                   *int
+	output_expires_at            *time.Time
+	input_deleted_at             *time.Time
+	output_deleted_at            *time.Time
+	downloaded_at                *time.Time
+	user_deleted_at              *time.Time
+	last_error_code              *string
+	last_error_message           *string
+	created_at                   *time.Time
+	updated_at                   *time.Time
+	submitted_at                 *time.Time
+	started_at                   *time.Time
+	finished_at                  *time.Time
+	settled_at                   *time.Time
+	clearedFields                map[string]struct{}
+	done                         bool
+	oldValue                     func(context.Context) (*BatchImageJob, error)
+	predicates                   []predicate.BatchImageJob
 }
 
 var _ ent.Mutation = (*BatchImageJobMutation)(nil)
@@ -12845,6 +12862,503 @@ func (m *BatchImageJobMutation) ResetSessionID() {
 	delete(m.clearedFields, batchimagejob.FieldSessionID)
 }
 
+// SetBaseUnitPrice sets the "base_unit_price" field.
+func (m *BatchImageJobMutation) SetBaseUnitPrice(f float64) {
+	m.base_unit_price = &f
+	m.addbase_unit_price = nil
+}
+
+// BaseUnitPrice returns the value of the "base_unit_price" field in the mutation.
+func (m *BatchImageJobMutation) BaseUnitPrice() (r float64, exists bool) {
+	v := m.base_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBaseUnitPrice returns the old "base_unit_price" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldBaseUnitPrice(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBaseUnitPrice is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBaseUnitPrice requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBaseUnitPrice: %w", err)
+	}
+	return oldValue.BaseUnitPrice, nil
+}
+
+// AddBaseUnitPrice adds f to the "base_unit_price" field.
+func (m *BatchImageJobMutation) AddBaseUnitPrice(f float64) {
+	if m.addbase_unit_price != nil {
+		*m.addbase_unit_price += f
+	} else {
+		m.addbase_unit_price = &f
+	}
+}
+
+// AddedBaseUnitPrice returns the value that was added to the "base_unit_price" field in this mutation.
+func (m *BatchImageJobMutation) AddedBaseUnitPrice() (r float64, exists bool) {
+	v := m.addbase_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetBaseUnitPrice resets all changes to the "base_unit_price" field.
+func (m *BatchImageJobMutation) ResetBaseUnitPrice() {
+	m.base_unit_price = nil
+	m.addbase_unit_price = nil
+}
+
+// SetGroupRateMultiplier sets the "group_rate_multiplier" field.
+func (m *BatchImageJobMutation) SetGroupRateMultiplier(f float64) {
+	m.group_rate_multiplier = &f
+	m.addgroup_rate_multiplier = nil
+}
+
+// GroupRateMultiplier returns the value of the "group_rate_multiplier" field in the mutation.
+func (m *BatchImageJobMutation) GroupRateMultiplier() (r float64, exists bool) {
+	v := m.group_rate_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldGroupRateMultiplier returns the old "group_rate_multiplier" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldGroupRateMultiplier(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldGroupRateMultiplier is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldGroupRateMultiplier requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldGroupRateMultiplier: %w", err)
+	}
+	return oldValue.GroupRateMultiplier, nil
+}
+
+// AddGroupRateMultiplier adds f to the "group_rate_multiplier" field.
+func (m *BatchImageJobMutation) AddGroupRateMultiplier(f float64) {
+	if m.addgroup_rate_multiplier != nil {
+		*m.addgroup_rate_multiplier += f
+	} else {
+		m.addgroup_rate_multiplier = &f
+	}
+}
+
+// AddedGroupRateMultiplier returns the value that was added to the "group_rate_multiplier" field in this mutation.
+func (m *BatchImageJobMutation) AddedGroupRateMultiplier() (r float64, exists bool) {
+	v := m.addgroup_rate_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetGroupRateMultiplier resets all changes to the "group_rate_multiplier" field.
+func (m *BatchImageJobMutation) ResetGroupRateMultiplier() {
+	m.group_rate_multiplier = nil
+	m.addgroup_rate_multiplier = nil
+}
+
+// SetAccountRateMultiplier sets the "account_rate_multiplier" field.
+func (m *BatchImageJobMutation) SetAccountRateMultiplier(f float64) {
+	m.account_rate_multiplier = &f
+	m.addaccount_rate_multiplier = nil
+}
+
+// AccountRateMultiplier returns the value of the "account_rate_multiplier" field in the mutation.
+func (m *BatchImageJobMutation) AccountRateMultiplier() (r float64, exists bool) {
+	v := m.account_rate_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldAccountRateMultiplier returns the old "account_rate_multiplier" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldAccountRateMultiplier(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldAccountRateMultiplier is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldAccountRateMultiplier requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldAccountRateMultiplier: %w", err)
+	}
+	return oldValue.AccountRateMultiplier, nil
+}
+
+// AddAccountRateMultiplier adds f to the "account_rate_multiplier" field.
+func (m *BatchImageJobMutation) AddAccountRateMultiplier(f float64) {
+	if m.addaccount_rate_multiplier != nil {
+		*m.addaccount_rate_multiplier += f
+	} else {
+		m.addaccount_rate_multiplier = &f
+	}
+}
+
+// AddedAccountRateMultiplier returns the value that was added to the "account_rate_multiplier" field in this mutation.
+func (m *BatchImageJobMutation) AddedAccountRateMultiplier() (r float64, exists bool) {
+	v := m.addaccount_rate_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetAccountRateMultiplier resets all changes to the "account_rate_multiplier" field.
+func (m *BatchImageJobMutation) ResetAccountRateMultiplier() {
+	m.account_rate_multiplier = nil
+	m.addaccount_rate_multiplier = nil
+}
+
+// SetBatchDiscountMultiplier sets the "batch_discount_multiplier" field.
+func (m *BatchImageJobMutation) SetBatchDiscountMultiplier(f float64) {
+	m.batch_discount_multiplier = &f
+	m.addbatch_discount_multiplier = nil
+}
+
+// BatchDiscountMultiplier returns the value of the "batch_discount_multiplier" field in the mutation.
+func (m *BatchImageJobMutation) BatchDiscountMultiplier() (r float64, exists bool) {
+	v := m.batch_discount_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBatchDiscountMultiplier returns the old "batch_discount_multiplier" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldBatchDiscountMultiplier(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBatchDiscountMultiplier is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBatchDiscountMultiplier requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBatchDiscountMultiplier: %w", err)
+	}
+	return oldValue.BatchDiscountMultiplier, nil
+}
+
+// AddBatchDiscountMultiplier adds f to the "batch_discount_multiplier" field.
+func (m *BatchImageJobMutation) AddBatchDiscountMultiplier(f float64) {
+	if m.addbatch_discount_multiplier != nil {
+		*m.addbatch_discount_multiplier += f
+	} else {
+		m.addbatch_discount_multiplier = &f
+	}
+}
+
+// AddedBatchDiscountMultiplier returns the value that was added to the "batch_discount_multiplier" field in this mutation.
+func (m *BatchImageJobMutation) AddedBatchDiscountMultiplier() (r float64, exists bool) {
+	v := m.addbatch_discount_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetBatchDiscountMultiplier resets all changes to the "batch_discount_multiplier" field.
+func (m *BatchImageJobMutation) ResetBatchDiscountMultiplier() {
+	m.batch_discount_multiplier = nil
+	m.addbatch_discount_multiplier = nil
+}
+
+// SetHoldMultiplier sets the "hold_multiplier" field.
+func (m *BatchImageJobMutation) SetHoldMultiplier(f float64) {
+	m.hold_multiplier = &f
+	m.addhold_multiplier = nil
+}
+
+// HoldMultiplier returns the value of the "hold_multiplier" field in the mutation.
+func (m *BatchImageJobMutation) HoldMultiplier() (r float64, exists bool) {
+	v := m.hold_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldHoldMultiplier returns the old "hold_multiplier" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldHoldMultiplier(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldHoldMultiplier is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldHoldMultiplier requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldHoldMultiplier: %w", err)
+	}
+	return oldValue.HoldMultiplier, nil
+}
+
+// AddHoldMultiplier adds f to the "hold_multiplier" field.
+func (m *BatchImageJobMutation) AddHoldMultiplier(f float64) {
+	if m.addhold_multiplier != nil {
+		*m.addhold_multiplier += f
+	} else {
+		m.addhold_multiplier = &f
+	}
+}
+
+// AddedHoldMultiplier returns the value that was added to the "hold_multiplier" field in this mutation.
+func (m *BatchImageJobMutation) AddedHoldMultiplier() (r float64, exists bool) {
+	v := m.addhold_multiplier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetHoldMultiplier resets all changes to the "hold_multiplier" field.
+func (m *BatchImageJobMutation) ResetHoldMultiplier() {
+	m.hold_multiplier = nil
+	m.addhold_multiplier = nil
+}
+
+// SetBillableUnitPrice sets the "billable_unit_price" field.
+func (m *BatchImageJobMutation) SetBillableUnitPrice(f float64) {
+	m.billable_unit_price = &f
+	m.addbillable_unit_price = nil
+}
+
+// BillableUnitPrice returns the value of the "billable_unit_price" field in the mutation.
+func (m *BatchImageJobMutation) BillableUnitPrice() (r float64, exists bool) {
+	v := m.billable_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBillableUnitPrice returns the old "billable_unit_price" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldBillableUnitPrice(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBillableUnitPrice is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBillableUnitPrice requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBillableUnitPrice: %w", err)
+	}
+	return oldValue.BillableUnitPrice, nil
+}
+
+// AddBillableUnitPrice adds f to the "billable_unit_price" field.
+func (m *BatchImageJobMutation) AddBillableUnitPrice(f float64) {
+	if m.addbillable_unit_price != nil {
+		*m.addbillable_unit_price += f
+	} else {
+		m.addbillable_unit_price = &f
+	}
+}
+
+// AddedBillableUnitPrice returns the value that was added to the "billable_unit_price" field in this mutation.
+func (m *BatchImageJobMutation) AddedBillableUnitPrice() (r float64, exists bool) {
+	v := m.addbillable_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetBillableUnitPrice resets all changes to the "billable_unit_price" field.
+func (m *BatchImageJobMutation) ResetBillableUnitPrice() {
+	m.billable_unit_price = nil
+	m.addbillable_unit_price = nil
+}
+
+// SetHoldUnitPrice sets the "hold_unit_price" field.
+func (m *BatchImageJobMutation) SetHoldUnitPrice(f float64) {
+	m.hold_unit_price = &f
+	m.addhold_unit_price = nil
+}
+
+// HoldUnitPrice returns the value of the "hold_unit_price" field in the mutation.
+func (m *BatchImageJobMutation) HoldUnitPrice() (r float64, exists bool) {
+	v := m.hold_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldHoldUnitPrice returns the old "hold_unit_price" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldHoldUnitPrice(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldHoldUnitPrice is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldHoldUnitPrice requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldHoldUnitPrice: %w", err)
+	}
+	return oldValue.HoldUnitPrice, nil
+}
+
+// AddHoldUnitPrice adds f to the "hold_unit_price" field.
+func (m *BatchImageJobMutation) AddHoldUnitPrice(f float64) {
+	if m.addhold_unit_price != nil {
+		*m.addhold_unit_price += f
+	} else {
+		m.addhold_unit_price = &f
+	}
+}
+
+// AddedHoldUnitPrice returns the value that was added to the "hold_unit_price" field in this mutation.
+func (m *BatchImageJobMutation) AddedHoldUnitPrice() (r float64, exists bool) {
+	v := m.addhold_unit_price
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetHoldUnitPrice resets all changes to the "hold_unit_price" field.
+func (m *BatchImageJobMutation) ResetHoldUnitPrice() {
+	m.hold_unit_price = nil
+	m.addhold_unit_price = nil
+}
+
+// SetPricingSnapshotVersion sets the "pricing_snapshot_version" field.
+func (m *BatchImageJobMutation) SetPricingSnapshotVersion(i int) {
+	m.pricing_snapshot_version = &i
+	m.addpricing_snapshot_version = nil
+}
+
+// PricingSnapshotVersion returns the value of the "pricing_snapshot_version" field in the mutation.
+func (m *BatchImageJobMutation) PricingSnapshotVersion() (r int, exists bool) {
+	v := m.pricing_snapshot_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldPricingSnapshotVersion returns the old "pricing_snapshot_version" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldPricingSnapshotVersion(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldPricingSnapshotVersion is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldPricingSnapshotVersion requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldPricingSnapshotVersion: %w", err)
+	}
+	return oldValue.PricingSnapshotVersion, nil
+}
+
+// AddPricingSnapshotVersion adds i to the "pricing_snapshot_version" field.
+func (m *BatchImageJobMutation) AddPricingSnapshotVersion(i int) {
+	if m.addpricing_snapshot_version != nil {
+		*m.addpricing_snapshot_version += i
+	} else {
+		m.addpricing_snapshot_version = &i
+	}
+}
+
+// AddedPricingSnapshotVersion returns the value that was added to the "pricing_snapshot_version" field in this mutation.
+func (m *BatchImageJobMutation) AddedPricingSnapshotVersion() (r int, exists bool) {
+	v := m.addpricing_snapshot_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetPricingSnapshotVersion resets all changes to the "pricing_snapshot_version" field.
+func (m *BatchImageJobMutation) ResetPricingSnapshotVersion() {
+	m.pricing_snapshot_version = nil
+	m.addpricing_snapshot_version = nil
+}
+
+// SetParentBatchID sets the "parent_batch_id" field.
+func (m *BatchImageJobMutation) SetParentBatchID(s string) {
+	m.parent_batch_id = &s
+}
+
+// ParentBatchID returns the value of the "parent_batch_id" field in the mutation.
+func (m *BatchImageJobMutation) ParentBatchID() (r string, exists bool) {
+	v := m.parent_batch_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldParentBatchID returns the old "parent_batch_id" field's value of the BatchImageJob entity.
+// If the BatchImageJob object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *BatchImageJobMutation) OldParentBatchID(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldParentBatchID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldParentBatchID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldParentBatchID: %w", err)
+	}
+	return oldValue.ParentBatchID, nil
+}
+
+// ClearParentBatchID clears the value of the "parent_batch_id" field.
+func (m *BatchImageJobMutation) ClearParentBatchID() {
+	m.parent_batch_id = nil
+	m.clearedFields[batchimagejob.FieldParentBatchID] = struct{}{}
+}
+
+// ParentBatchIDCleared returns if the "parent_batch_id" field was cleared in this mutation.
+func (m *BatchImageJobMutation) ParentBatchIDCleared() bool {
+	_, ok := m.clearedFields[batchimagejob.FieldParentBatchID]
+	return ok
+}
+
+// ResetParentBatchID resets all changes to the "parent_batch_id" field.
+func (m *BatchImageJobMutation) ResetParentBatchID() {
+	m.parent_batch_id = nil
+	delete(m.clearedFields, batchimagejob.FieldParentBatchID)
+}
+
 // SetVersion sets the "version" field.
 func (m *BatchImageJobMutation) SetVersion(i int) {
 	m.version = &i
@@ -13546,7 +14060,7 @@ func (m *BatchImageJobMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *BatchImageJobMutation) Fields() []string {
-	fields := make([]string, 0, 41)
+	fields := make([]string, 0, 50)
 	if m.batch_id != nil {
 		fields = append(fields, batchimagejob.FieldBatchID)
 	}
@@ -13627,6 +14141,33 @@ func (m *BatchImageJobMutation) Fields() []string {
 	}
 	if m.session_id != nil {
 		fields = append(fields, batchimagejob.FieldSessionID)
+	}
+	if m.base_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldBaseUnitPrice)
+	}
+	if m.group_rate_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldGroupRateMultiplier)
+	}
+	if m.account_rate_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldAccountRateMultiplier)
+	}
+	if m.batch_discount_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldBatchDiscountMultiplier)
+	}
+	if m.hold_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldHoldMultiplier)
+	}
+	if m.billable_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldBillableUnitPrice)
+	}
+	if m.hold_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldHoldUnitPrice)
+	}
+	if m.pricing_snapshot_version != nil {
+		fields = append(fields, batchimagejob.FieldPricingSnapshotVersion)
+	}
+	if m.parent_batch_id != nil {
+		fields = append(fields, batchimagejob.FieldParentBatchID)
 	}
 	if m.version != nil {
 		fields = append(fields, batchimagejob.FieldVersion)
@@ -13732,6 +14273,24 @@ func (m *BatchImageJobMutation) Field(name string) (ent.Value, bool) {
 		return m.RetryCount()
 	case batchimagejob.FieldSessionID:
 		return m.SessionID()
+	case batchimagejob.FieldBaseUnitPrice:
+		return m.BaseUnitPrice()
+	case batchimagejob.FieldGroupRateMultiplier:
+		return m.GroupRateMultiplier()
+	case batchimagejob.FieldAccountRateMultiplier:
+		return m.AccountRateMultiplier()
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		return m.BatchDiscountMultiplier()
+	case batchimagejob.FieldHoldMultiplier:
+		return m.HoldMultiplier()
+	case batchimagejob.FieldBillableUnitPrice:
+		return m.BillableUnitPrice()
+	case batchimagejob.FieldHoldUnitPrice:
+		return m.HoldUnitPrice()
+	case batchimagejob.FieldPricingSnapshotVersion:
+		return m.PricingSnapshotVersion()
+	case batchimagejob.FieldParentBatchID:
+		return m.ParentBatchID()
 	case batchimagejob.FieldVersion:
 		return m.Version()
 	case batchimagejob.FieldOutputExpiresAt:
@@ -13823,6 +14382,24 @@ func (m *BatchImageJobMutation) OldField(ctx context.Context, name string) (ent.
 		return m.OldRetryCount(ctx)
 	case batchimagejob.FieldSessionID:
 		return m.OldSessionID(ctx)
+	case batchimagejob.FieldBaseUnitPrice:
+		return m.OldBaseUnitPrice(ctx)
+	case batchimagejob.FieldGroupRateMultiplier:
+		return m.OldGroupRateMultiplier(ctx)
+	case batchimagejob.FieldAccountRateMultiplier:
+		return m.OldAccountRateMultiplier(ctx)
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		return m.OldBatchDiscountMultiplier(ctx)
+	case batchimagejob.FieldHoldMultiplier:
+		return m.OldHoldMultiplier(ctx)
+	case batchimagejob.FieldBillableUnitPrice:
+		return m.OldBillableUnitPrice(ctx)
+	case batchimagejob.FieldHoldUnitPrice:
+		return m.OldHoldUnitPrice(ctx)
+	case batchimagejob.FieldPricingSnapshotVersion:
+		return m.OldPricingSnapshotVersion(ctx)
+	case batchimagejob.FieldParentBatchID:
+		return m.OldParentBatchID(ctx)
 	case batchimagejob.FieldVersion:
 		return m.OldVersion(ctx)
 	case batchimagejob.FieldOutputExpiresAt:
@@ -14049,6 +14626,69 @@ func (m *BatchImageJobMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetSessionID(v)
 		return nil
+	case batchimagejob.FieldBaseUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBaseUnitPrice(v)
+		return nil
+	case batchimagejob.FieldGroupRateMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetGroupRateMultiplier(v)
+		return nil
+	case batchimagejob.FieldAccountRateMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAccountRateMultiplier(v)
+		return nil
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBatchDiscountMultiplier(v)
+		return nil
+	case batchimagejob.FieldHoldMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetHoldMultiplier(v)
+		return nil
+	case batchimagejob.FieldBillableUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBillableUnitPrice(v)
+		return nil
+	case batchimagejob.FieldHoldUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetHoldUnitPrice(v)
+		return nil
+	case batchimagejob.FieldPricingSnapshotVersion:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetPricingSnapshotVersion(v)
+		return nil
+	case batchimagejob.FieldParentBatchID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetParentBatchID(v)
+		return nil
 	case batchimagejob.FieldVersion:
 		v, ok := value.(int)
 		if !ok {
@@ -14188,6 +14828,30 @@ func (m *BatchImageJobMutation) AddedFields() []string {
 	if m.addretry_count != nil {
 		fields = append(fields, batchimagejob.FieldRetryCount)
 	}
+	if m.addbase_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldBaseUnitPrice)
+	}
+	if m.addgroup_rate_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldGroupRateMultiplier)
+	}
+	if m.addaccount_rate_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldAccountRateMultiplier)
+	}
+	if m.addbatch_discount_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldBatchDiscountMultiplier)
+	}
+	if m.addhold_multiplier != nil {
+		fields = append(fields, batchimagejob.FieldHoldMultiplier)
+	}
+	if m.addbillable_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldBillableUnitPrice)
+	}
+	if m.addhold_unit_price != nil {
+		fields = append(fields, batchimagejob.FieldHoldUnitPrice)
+	}
+	if m.addpricing_snapshot_version != nil {
+		fields = append(fields, batchimagejob.FieldPricingSnapshotVersion)
+	}
 	if m.addversion != nil {
 		fields = append(fields, batchimagejob.FieldVersion)
 	}
@@ -14221,6 +14885,22 @@ func (m *BatchImageJobMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedActualCost()
 	case batchimagejob.FieldRetryCount:
 		return m.AddedRetryCount()
+	case batchimagejob.FieldBaseUnitPrice:
+		return m.AddedBaseUnitPrice()
+	case batchimagejob.FieldGroupRateMultiplier:
+		return m.AddedGroupRateMultiplier()
+	case batchimagejob.FieldAccountRateMultiplier:
+		return m.AddedAccountRateMultiplier()
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		return m.AddedBatchDiscountMultiplier()
+	case batchimagejob.FieldHoldMultiplier:
+		return m.AddedHoldMultiplier()
+	case batchimagejob.FieldBillableUnitPrice:
+		return m.AddedBillableUnitPrice()
+	case batchimagejob.FieldHoldUnitPrice:
+		return m.AddedHoldUnitPrice()
+	case batchimagejob.FieldPricingSnapshotVersion:
+		return m.AddedPricingSnapshotVersion()
 	case batchimagejob.FieldVersion:
 		return m.AddedVersion()
 	}
@@ -14309,6 +14989,62 @@ func (m *BatchImageJobMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddRetryCount(v)
 		return nil
+	case batchimagejob.FieldBaseUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBaseUnitPrice(v)
+		return nil
+	case batchimagejob.FieldGroupRateMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddGroupRateMultiplier(v)
+		return nil
+	case batchimagejob.FieldAccountRateMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddAccountRateMultiplier(v)
+		return nil
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBatchDiscountMultiplier(v)
+		return nil
+	case batchimagejob.FieldHoldMultiplier:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddHoldMultiplier(v)
+		return nil
+	case batchimagejob.FieldBillableUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBillableUnitPrice(v)
+		return nil
+	case batchimagejob.FieldHoldUnitPrice:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddHoldUnitPrice(v)
+		return nil
+	case batchimagejob.FieldPricingSnapshotVersion:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddPricingSnapshotVersion(v)
+		return nil
 	case batchimagejob.FieldVersion:
 		v, ok := value.(int)
 		if !ok {
@@ -14365,6 +15101,9 @@ func (m *BatchImageJobMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(batchimagejob.FieldSessionID) {
 		fields = append(fields, batchimagejob.FieldSessionID)
+	}
+	if m.FieldCleared(batchimagejob.FieldParentBatchID) {
+		fields = append(fields, batchimagejob.FieldParentBatchID)
 	}
 	if m.FieldCleared(batchimagejob.FieldOutputExpiresAt) {
 		fields = append(fields, batchimagejob.FieldOutputExpiresAt)
@@ -14454,6 +15193,9 @@ func (m *BatchImageJobMutation) ClearField(name string) error {
 		return nil
 	case batchimagejob.FieldSessionID:
 		m.ClearSessionID()
+		return nil
+	case batchimagejob.FieldParentBatchID:
+		m.ClearParentBatchID()
 		return nil
 	case batchimagejob.FieldOutputExpiresAt:
 		m.ClearOutputExpiresAt()
@@ -14576,6 +15318,33 @@ func (m *BatchImageJobMutation) ResetField(name string) error {
 		return nil
 	case batchimagejob.FieldSessionID:
 		m.ResetSessionID()
+		return nil
+	case batchimagejob.FieldBaseUnitPrice:
+		m.ResetBaseUnitPrice()
+		return nil
+	case batchimagejob.FieldGroupRateMultiplier:
+		m.ResetGroupRateMultiplier()
+		return nil
+	case batchimagejob.FieldAccountRateMultiplier:
+		m.ResetAccountRateMultiplier()
+		return nil
+	case batchimagejob.FieldBatchDiscountMultiplier:
+		m.ResetBatchDiscountMultiplier()
+		return nil
+	case batchimagejob.FieldHoldMultiplier:
+		m.ResetHoldMultiplier()
+		return nil
+	case batchimagejob.FieldBillableUnitPrice:
+		m.ResetBillableUnitPrice()
+		return nil
+	case batchimagejob.FieldHoldUnitPrice:
+		m.ResetHoldUnitPrice()
+		return nil
+	case batchimagejob.FieldPricingSnapshotVersion:
+		m.ResetPricingSnapshotVersion()
+		return nil
+	case batchimagejob.FieldParentBatchID:
+		m.ResetParentBatchID()
 		return nil
 	case batchimagejob.FieldVersion:
 		m.ResetVersion()
@@ -44358,6 +45127,9 @@ type UsageLogMutation struct {
 	inbound_endpoint             *string
 	upstream_endpoint            *string
 	openai_ws_mode               *bool
+	request_type                 *int8
+	addrequest_type              *int8
+	service_tier                 *string
 	reasoning_effort             *string
 	billing_type                 *int8
 	addbilling_type              *int8
@@ -46498,6 +47270,111 @@ func (m *UsageLogMutation) ResetOpenaiWsMode() {
 	m.openai_ws_mode = nil
 }
 
+// SetRequestType sets the "request_type" field.
+func (m *UsageLogMutation) SetRequestType(i int8) {
+	m.request_type = &i
+	m.addrequest_type = nil
+}
+
+// RequestType returns the value of the "request_type" field in the mutation.
+func (m *UsageLogMutation) RequestType() (r int8, exists bool) {
+	v := m.request_type
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldRequestType returns the old "request_type" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldRequestType(ctx context.Context) (v int8, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldRequestType is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldRequestType requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldRequestType: %w", err)
+	}
+	return oldValue.RequestType, nil
+}
+
+// AddRequestType adds i to the "request_type" field.
+func (m *UsageLogMutation) AddRequestType(i int8) {
+	if m.addrequest_type != nil {
+		*m.addrequest_type += i
+	} else {
+		m.addrequest_type = &i
+	}
+}
+
+// AddedRequestType returns the value that was added to the "request_type" field in this mutation.
+func (m *UsageLogMutation) AddedRequestType() (r int8, exists bool) {
+	v := m.addrequest_type
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetRequestType resets all changes to the "request_type" field.
+func (m *UsageLogMutation) ResetRequestType() {
+	m.request_type = nil
+	m.addrequest_type = nil
+}
+
+// SetServiceTier sets the "service_tier" field.
+func (m *UsageLogMutation) SetServiceTier(s string) {
+	m.service_tier = &s
+}
+
+// ServiceTier returns the value of the "service_tier" field in the mutation.
+func (m *UsageLogMutation) ServiceTier() (r string, exists bool) {
+	v := m.service_tier
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldServiceTier returns the old "service_tier" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldServiceTier(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldServiceTier is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldServiceTier requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldServiceTier: %w", err)
+	}
+	return oldValue.ServiceTier, nil
+}
+
+// ClearServiceTier clears the value of the "service_tier" field.
+func (m *UsageLogMutation) ClearServiceTier() {
+	m.service_tier = nil
+	m.clearedFields[usagelog.FieldServiceTier] = struct{}{}
+}
+
+// ServiceTierCleared returns if the "service_tier" field was cleared in this mutation.
+func (m *UsageLogMutation) ServiceTierCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldServiceTier]
+	return ok
+}
+
+// ResetServiceTier resets all changes to the "service_tier" field.
+func (m *UsageLogMutation) ResetServiceTier() {
+	m.service_tier = nil
+	delete(m.clearedFields, usagelog.FieldServiceTier)
+}
+
 // SetReasoningEffort sets the "reasoning_effort" field.
 func (m *UsageLogMutation) SetReasoningEffort(s string) {
 	m.reasoning_effort = &s
@@ -47594,7 +48471,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 57)
+	fields := make([]string, 0, 59)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -47711,6 +48588,12 @@ func (m *UsageLogMutation) Fields() []string {
 	}
 	if m.openai_ws_mode != nil {
 		fields = append(fields, usagelog.FieldOpenaiWsMode)
+	}
+	if m.request_type != nil {
+		fields = append(fields, usagelog.FieldRequestType)
+	}
+	if m.service_tier != nil {
+		fields = append(fields, usagelog.FieldServiceTier)
 	}
 	if m.reasoning_effort != nil {
 		fields = append(fields, usagelog.FieldReasoningEffort)
@@ -47852,6 +48735,10 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.UpstreamEndpoint()
 	case usagelog.FieldOpenaiWsMode:
 		return m.OpenaiWsMode()
+	case usagelog.FieldRequestType:
+		return m.RequestType()
+	case usagelog.FieldServiceTier:
+		return m.ServiceTier()
 	case usagelog.FieldReasoningEffort:
 		return m.ReasoningEffort()
 	case usagelog.FieldBillingType:
@@ -47975,6 +48862,10 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldUpstreamEndpoint(ctx)
 	case usagelog.FieldOpenaiWsMode:
 		return m.OldOpenaiWsMode(ctx)
+	case usagelog.FieldRequestType:
+		return m.OldRequestType(ctx)
+	case usagelog.FieldServiceTier:
+		return m.OldServiceTier(ctx)
 	case usagelog.FieldReasoningEffort:
 		return m.OldReasoningEffort(ctx)
 	case usagelog.FieldBillingType:
@@ -48293,6 +49184,20 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetOpenaiWsMode(v)
 		return nil
+	case usagelog.FieldRequestType:
+		v, ok := value.(int8)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetRequestType(v)
+		return nil
+	case usagelog.FieldServiceTier:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetServiceTier(v)
+		return nil
 	case usagelog.FieldReasoningEffort:
 		v, ok := value.(string)
 		if !ok {
@@ -48487,6 +49392,9 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addimage_output_cost != nil {
 		fields = append(fields, usagelog.FieldImageOutputCost)
 	}
+	if m.addrequest_type != nil {
+		fields = append(fields, usagelog.FieldRequestType)
+	}
 	if m.addbilling_type != nil {
 		fields = append(fields, usagelog.FieldBillingType)
 	}
@@ -48553,6 +49461,8 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedImageOutputTokens()
 	case usagelog.FieldImageOutputCost:
 		return m.AddedImageOutputCost()
+	case usagelog.FieldRequestType:
+		return m.AddedRequestType()
 	case usagelog.FieldBillingType:
 		return m.AddedBillingType()
 	case usagelog.FieldDurationMs:
@@ -48714,6 +49624,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddImageOutputCost(v)
 		return nil
+	case usagelog.FieldRequestType:
+		v, ok := value.(int8)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddRequestType(v)
+		return nil
 	case usagelog.FieldBillingType:
 		v, ok := value.(int8)
 		if !ok {
@@ -48809,6 +49726,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldUpstreamEndpoint) {
 		fields = append(fields, usagelog.FieldUpstreamEndpoint)
 	}
+	if m.FieldCleared(usagelog.FieldServiceTier) {
+		fields = append(fields, usagelog.FieldServiceTier)
+	}
 	if m.FieldCleared(usagelog.FieldReasoningEffort) {
 		fields = append(fields, usagelog.FieldReasoningEffort)
 	}
@@ -48903,6 +49823,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldUpstreamEndpoint:
 		m.ClearUpstreamEndpoint()
+		return nil
+	case usagelog.FieldServiceTier:
+		m.ClearServiceTier()
 		return nil
 	case usagelog.FieldReasoningEffort:
 		m.ClearReasoningEffort()
@@ -49064,6 +49987,12 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldOpenaiWsMode:
 		m.ResetOpenaiWsMode()
+		return nil
+	case usagelog.FieldRequestType:
+		m.ResetRequestType()
+		return nil
+	case usagelog.FieldServiceTier:
+		m.ResetServiceTier()
 		return nil
 	case usagelog.FieldReasoningEffort:
 		m.ResetReasoningEffort()

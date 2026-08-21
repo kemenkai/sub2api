@@ -142,6 +142,11 @@ func (UsageLog) Fields() []ent.Field {
 		field.String("upstream_endpoint").MaxLen(128).Optional().Nillable(),
 		// OpenAI WS 模式与推理强度
 		field.Bool("openai_ws_mode").Default(false),
+		// request_type: 请求类型枚举（0=unknown 1=sync 2=stream 3=ws_v2 4=cyber_blocked 5=live），
+		// 来自原 PG 迁移 061/173/188，运行时经原生 SQL 读写
+		field.Int8("request_type").Default(0),
+		// service_tier: OpenAI service tier 快照，来自原 PG 迁移 070
+		field.String("service_tier").MaxLen(16).Optional().Nillable(),
 		field.String("reasoning_effort").MaxLen(20).Optional().Nillable(),
 
 		// 其他字段

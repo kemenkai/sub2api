@@ -92,6 +92,10 @@ const (
 	FieldUpstreamEndpoint = "upstream_endpoint"
 	// FieldOpenaiWsMode holds the string denoting the openai_ws_mode field in the database.
 	FieldOpenaiWsMode = "openai_ws_mode"
+	// FieldRequestType holds the string denoting the request_type field in the database.
+	FieldRequestType = "request_type"
+	// FieldServiceTier holds the string denoting the service_tier field in the database.
+	FieldServiceTier = "service_tier"
 	// FieldReasoningEffort holds the string denoting the reasoning_effort field in the database.
 	FieldReasoningEffort = "reasoning_effort"
 	// FieldBillingType holds the string denoting the billing_type field in the database.
@@ -219,6 +223,8 @@ var Columns = []string{
 	FieldInboundEndpoint,
 	FieldUpstreamEndpoint,
 	FieldOpenaiWsMode,
+	FieldRequestType,
+	FieldServiceTier,
 	FieldReasoningEffort,
 	FieldBillingType,
 	FieldStream,
@@ -310,6 +316,10 @@ var (
 	UpstreamEndpointValidator func(string) error
 	// DefaultOpenaiWsMode holds the default value on creation for the "openai_ws_mode" field.
 	DefaultOpenaiWsMode bool
+	// DefaultRequestType holds the default value on creation for the "request_type" field.
+	DefaultRequestType int8
+	// ServiceTierValidator is a validator for the "service_tier" field. It is called by the builders before save.
+	ServiceTierValidator func(string) error
 	// ReasoningEffortValidator is a validator for the "reasoning_effort" field. It is called by the builders before save.
 	ReasoningEffortValidator func(string) error
 	// DefaultBillingType holds the default value on creation for the "billing_type" field.
@@ -541,6 +551,16 @@ func ByUpstreamEndpoint(opts ...sql.OrderTermOption) OrderOption {
 // ByOpenaiWsMode orders the results by the openai_ws_mode field.
 func ByOpenaiWsMode(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldOpenaiWsMode, opts...).ToFunc()
+}
+
+// ByRequestType orders the results by the request_type field.
+func ByRequestType(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRequestType, opts...).ToFunc()
+}
+
+// ByServiceTier orders the results by the service_tier field.
+func ByServiceTier(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldServiceTier, opts...).ToFunc()
 }
 
 // ByReasoningEffort orders the results by the reasoning_effort field.
