@@ -2879,7 +2879,9 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	snapshot *service.UpstreamBillingProbeSnapshot,
 	rateMultiplier *float64,
 ) error {
-	payload, err := json.Marshal(map[string]any{service.UpstreamBillingProbeExtraKey: snapshot})
+	// 注意：直接序列化快照本体（PG 原版是顶层 jsonb 合并 `extra || payload`），
+	// 不要再包一层 {"upstream_billing_probe": ...}，否则 json_set 会产生双重嵌套。
+	payload, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
 	}
@@ -2887,11 +2889,10 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if err != nil {
 		return err
 	}
-	var expectedSnapshot any
-	if account.Extra != nil {
-		expectedSnapshot = account.Extra[service.UpstreamBillingProbeExtraKey]
-	}
-	expectedSnapshotJSON, err := json.Marshal(expectedSnapshot)
+	// SQLite 语义说明：PG jsonb 做语义归一化（键序无关）比较，而 SQLite 按文本原样比较。
+	// 写入侧是结构体 Marshal（字段序固定），读回后是 map（Marshal 按键名排序），
+	// 两者字节序不同会导致 CAS 条件恒不匹配。这里把期望值经结构体规范化后再比较。
+	expectedSnapshotJSON, err := canonicalizeProbeSnapshotJSON(account.Extra)
 	if err != nil {
 		return err
 	}
@@ -2956,6 +2957,28 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		return service.ErrUpstreamBillingProbeIdentityChanged
 	}
 	return enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil)
+}
+
+// canonicalizeProbeSnapshotJSON 把 account.Extra 中读回的探针快照（map 形态）
+// 规范化为与写入侧（结构体 Marshal，字段序固定）字节一致的 JSON 文本。
+// SQLite 按文本比较 JSON（PG jsonb 是语义比较），不做规范化会让 CAS 恒不匹配。
+func canonicalizeProbeSnapshotJSON(extra map[string]any) ([]byte, error) {
+	if extra == nil {
+		return []byte("null"), nil
+	}
+	raw, ok := extra[service.UpstreamBillingProbeExtraKey]
+	if !ok || raw == nil {
+		return []byte("null"), nil
+	}
+	mapJSON, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var snap service.UpstreamBillingProbeSnapshot
+	if err := json.Unmarshal(mapJSON, &snap); err != nil {
+		return nil, err
+	}
+	return json.Marshal(&snap)
 }
 
 func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, account *service.Account) (bool, error) {

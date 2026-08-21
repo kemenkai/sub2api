@@ -64,6 +64,13 @@ type AccountHandler struct {
 	grokImportProber        grokImportProber
 	upstreamBillingProbe    *service.UpstreamBillingProbeService
 	ollamaCloudUsage        *service.OllamaCloudUsageService
+	pricingService          *service.PricingService
+}
+
+// SetPricingService attaches the pricing service so model pickers can include
+// the synced model catalog (latest models) instead of only hardcoded defaults.
+func (h *AccountHandler) SetPricingService(pricing *service.PricingService) {
+	h.pricingService = pricing
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -2559,6 +2566,36 @@ func (h *AccountHandler) SetSchedulable(c *gin.Context) {
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
 
+
+// syncedModelIDs 返回默认模型 ID 与已同步定价目录（PricingService）中对应
+// provider 模型的并集：默认列表保持原有顺序，仅同步目录新增的模型排序后追加在尾部。
+// 未配置/未同步定价目录时退化为默认列表。
+func (h *AccountHandler) syncedModelIDs(defaultIDs []string, providers ...string) []string {
+	seen := make(map[string]struct{}, len(defaultIDs))
+	out := make([]string, 0, len(defaultIDs))
+	for _, id := range defaultIDs {
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if h.pricingService == nil {
+		return out
+	}
+	extra := make(map[string]struct{})
+	for _, provider := range providers {
+		for _, name := range h.pricingService.ListModelNamesByProvider(provider) {
+			if _, ok := seen[name]; !ok {
+				extra[name] = struct{}{}
+			}
+		}
+	}
+	extras := make([]string, 0, len(extra))
+	for id := range extra {
+		extras = append(extras, id)
+	}
+	sort.Strings(extras)
+	return append(out, extras...)
+}
+
 // GetAvailableModels handles getting available models for an account
 // GET /api/v1/admin/accounts/:id/models
 func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
@@ -2576,15 +2613,15 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 
 	// Handle OpenAI accounts
 	if account.IsOpenAI() {
-		// OpenAI 自动透传会绕过常规模型改写，测试/模型列表也应回落到默认模型集。
+		// OpenAI 自动透传会绕过常规模型改写，测试/模型列表回落到默认+已同步目录。
 		if account.IsOpenAIPassthroughEnabled() {
-			response.Success(c, openai.DefaultModels)
+			response.Success(c, h.openaiModelsWithSynced())
 			return
 		}
 
 		mapping := account.GetModelMapping()
 		if len(mapping) == 0 {
-			response.Success(c, openai.DefaultModels)
+			response.Success(c, h.openaiModelsWithSynced())
 			return
 		}
 
@@ -2614,16 +2651,16 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 
 	// Handle Gemini accounts
 	if account.IsGemini() {
-		// For OAuth accounts: return default Gemini models
+		// For OAuth accounts: return default Gemini models（合并已同步目录）
 		if account.IsOAuth() {
-			response.Success(c, geminicli.DefaultModels)
+			response.Success(c, h.geminiModelsWithSynced())
 			return
 		}
 
 		// For API Key accounts: return models based on model_mapping
 		mapping := account.GetModelMapping()
 		if len(mapping) == 0 {
-			response.Success(c, geminicli.DefaultModels)
+			response.Success(c, h.geminiModelsWithSynced())
 			return
 		}
 
@@ -2652,8 +2689,8 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 
 	// Handle Antigravity accounts: return Claude + Gemini models
 	if account.Platform == service.PlatformAntigravity {
-		// 直接复用 antigravity.DefaultModels()，与 /v1/models 端点保持同步
-		response.Success(c, antigravity.DefaultModels())
+		// 在 antigravity.DefaultModels() 基础上合并已同步目录（claude+gemini）
+		response.Success(c, h.antigravityModelsWithSynced())
 		return
 	}
 
@@ -2708,17 +2745,17 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 	}
 
 	// Handle Claude/Anthropic accounts
-	// For OAuth and Setup-Token accounts: return default models
+	// For OAuth and Setup-Token accounts: return default models（合并已同步目录）
 	if account.IsOAuth() {
-		response.Success(c, claude.DefaultModels)
+		response.Success(c, h.claudeModelsWithSynced())
 		return
 	}
 
 	// For API Key accounts: return models based on model_mapping
 	mapping := account.GetModelMapping()
 	if len(mapping) == 0 {
-		// No mapping configured, return default models
-		response.Success(c, claude.DefaultModels)
+		// No mapping configured, return default + synced models
+		response.Success(c, h.claudeModelsWithSynced())
 		return
 	}
 
@@ -2746,6 +2783,96 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 	}
 
 	response.Success(c, models)
+}
+
+// openaiModelsWithSynced 返回 OpenAI 默认模型与已同步目录模型的并集。
+func (h *AccountHandler) openaiModelsWithSynced() []openai.Model {
+	byID := make(map[string]openai.Model, len(openai.DefaultModels))
+	for _, m := range openai.DefaultModels {
+		byID[m.ID] = m
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	merged := h.syncedModelIDs(ids, "openai")
+	models := make([]openai.Model, 0, len(merged))
+	for _, id := range merged {
+		if m, ok := byID[id]; ok {
+			models = append(models, m)
+			continue
+		}
+		models = append(models, openai.Model{ID: id, Object: "model", Type: "model", DisplayName: id})
+	}
+	return models
+}
+
+// geminiModelsWithSynced 返回 Gemini 默认模型与已同步目录模型的并集。
+func (h *AccountHandler) geminiModelsWithSynced() []geminicli.Model {
+	byID := make(map[string]geminicli.Model, len(geminicli.DefaultModels))
+	for _, m := range geminicli.DefaultModels {
+		byID[m.ID] = m
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	merged := h.syncedModelIDs(ids, "gemini")
+	models := make([]geminicli.Model, 0, len(merged))
+	for _, id := range merged {
+		if m, ok := byID[id]; ok {
+			models = append(models, m)
+			continue
+		}
+		models = append(models, geminicli.Model{ID: id, Type: "model", DisplayName: id})
+	}
+	return models
+}
+
+// claudeModelsWithSynced 返回 Claude 默认模型与已同步目录模型的并集。
+func (h *AccountHandler) claudeModelsWithSynced() []claude.Model {
+	byID := make(map[string]claude.Model, len(claude.DefaultModels))
+	for _, m := range claude.DefaultModels {
+		byID[m.ID] = m
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	merged := h.syncedModelIDs(ids, "anthropic")
+	models := make([]claude.Model, 0, len(merged))
+	for _, id := range merged {
+		if m, ok := byID[id]; ok {
+			models = append(models, m)
+			continue
+		}
+		models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
+	}
+	return models
+}
+
+// antigravityModelsWithSynced 返回 Antigravity 默认模型与已同步目录模型的并集
+// （Antigravity 同时承载 Claude 与 Gemini 模型）。
+func (h *AccountHandler) antigravityModelsWithSynced() []antigravity.ClaudeModel {
+	defaults := antigravity.DefaultModels()
+	byID := make(map[string]antigravity.ClaudeModel, len(defaults))
+	for _, m := range defaults {
+		byID[m.ID] = m
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	merged := h.syncedModelIDs(ids, "anthropic", "gemini")
+	models := make([]antigravity.ClaudeModel, 0, len(merged))
+	for _, id := range merged {
+		if m, ok := byID[id]; ok {
+			models = append(models, m)
+			continue
+		}
+		models = append(models, antigravity.ClaudeModel{ID: id, Type: "model", DisplayName: id})
+	}
+	return models
 }
 
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.

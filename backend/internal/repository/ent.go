@@ -73,7 +73,24 @@ func migrateSQLite(ctx context.Context, client *ent.Client, db *sql.DB) error {
 	if err := seedSQLiteData(ctx, db); err != nil {
 		return fmt.Errorf("sqlite seed data: %w", err)
 	}
+	if err := repairSQLiteData(ctx, db); err != nil {
+		return fmt.Errorf("sqlite data repair: %w", err)
+	}
 	return ensureDefaultGroup(ctx, client)
+}
+
+// repairSQLiteData 执行幂等的存量数据修复（每次启动安全重放）。
+func repairSQLiteData(ctx context.Context, db *sql.DB) error {
+	// 修复早期 SQLite 版探针快照写入的双重嵌套：
+	// extra.upstream_billing_probe 曾被误写为 {"upstream_billing_probe": {...}}，
+	// 这里把内层快照提升回正确层级。
+	_, err := db.ExecContext(ctx, `
+		UPDATE accounts
+		SET extra = json_set(extra, '$.upstream_billing_probe',
+		                     json_extract(extra, '$.upstream_billing_probe.upstream_billing_probe'))
+		WHERE json_type(extra, '$.upstream_billing_probe.upstream_billing_probe') IS NOT NULL
+	`)
+	return err
 }
 
 // InitEnt 初始化 Ent ORM 客户端并返回客户端实例和底层的 *sql.DB。
