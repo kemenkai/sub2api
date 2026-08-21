@@ -2792,8 +2792,8 @@ func (h *AccountHandler) openaiModelsWithSynced() []openai.Model {
 		byID[m.ID] = m
 	}
 	ids := make([]string, 0, len(byID))
-	for id := range byID {
-		ids = append(ids, id)
+	for _, m := range openai.DefaultModels {
+		ids = append(ids, m.ID)
 	}
 	merged := h.syncedModelIDs(ids, "openai")
 	models := make([]openai.Model, 0, len(merged))
@@ -2814,8 +2814,8 @@ func (h *AccountHandler) geminiModelsWithSynced() []geminicli.Model {
 		byID[m.ID] = m
 	}
 	ids := make([]string, 0, len(byID))
-	for id := range byID {
-		ids = append(ids, id)
+	for _, m := range geminicli.DefaultModels {
+		ids = append(ids, m.ID)
 	}
 	merged := h.syncedModelIDs(ids, "gemini")
 	models := make([]geminicli.Model, 0, len(merged))
@@ -2836,8 +2836,8 @@ func (h *AccountHandler) claudeModelsWithSynced() []claude.Model {
 		byID[m.ID] = m
 	}
 	ids := make([]string, 0, len(byID))
-	for id := range byID {
-		ids = append(ids, id)
+	for _, m := range claude.DefaultModels {
+		ids = append(ids, m.ID)
 	}
 	merged := h.syncedModelIDs(ids, "anthropic")
 	models := make([]claude.Model, 0, len(merged))
@@ -2860,8 +2860,8 @@ func (h *AccountHandler) antigravityModelsWithSynced() []antigravity.ClaudeModel
 		byID[m.ID] = m
 	}
 	ids := make([]string, 0, len(byID))
-	for id := range byID {
-		ids = append(ids, id)
+	for _, m := range defaults {
+		ids = append(ids, m.ID)
 	}
 	merged := h.syncedModelIDs(ids, "anthropic", "gemini")
 	models := make([]antigravity.ClaudeModel, 0, len(merged))
