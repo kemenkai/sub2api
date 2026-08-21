@@ -2920,6 +2920,37 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	if !proxyMatches {
 		return service.ErrUpstreamBillingProbeIdentityChanged
 	}
+	// 快照内容比较在 Go 侧做语义比较（同一事务内；SQLite 单写者串行化，等价于
+	// PG 的 jsonb 语义相等）。历史上快照存在两种文本形态（结构体字段序 / map 键序），
+	// 文本比较会恒不匹配，因此不能放进 SQL WHERE。
+	var storedSnapshotText string
+	rows, err := client.QueryContext(ctx, `
+		SELECT COALESCE(extra -> 'upstream_billing_probe', 'null')
+		FROM accounts
+		WHERE id = $1 AND deleted_at IS NULL
+	`, account.ID)
+	if err != nil {
+		return err
+	}
+	if rows.Next() {
+		if err := rows.Scan(&storedSnapshotText); err != nil {
+			_ = rows.Close()
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	storedCanon, err := canonicalProbeSnapshotText(storedSnapshotText)
+	if err != nil {
+		return err
+	}
+	if storedCanon != string(expectedSnapshotJSON) {
+		return service.ErrUpstreamBillingProbeIdentityChanged
+	}
+
 	var proxyID any
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
@@ -2929,23 +2960,22 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		SET
 			extra = json_set(COALESCE(extra, '{}'), '$.upstream_billing_probe', json($1)),
 			rate_multiplier = CASE
-				WHEN $10 IS NOT NULL
+				WHEN $9 IS NOT NULL
 					AND json_type(extra, '$.upstream_billing_probe_enabled') = 'true'
 					AND json_type(extra, '$.upstream_billing_rate_sync_enabled') = 'true'
-				THEN $10
+				THEN $9
 				ELSE rate_multiplier
 			END,
-			updated_at = $11
+			updated_at = $10
 		WHERE id = $2
 			AND platform = $3
 			AND type = $4
 			AND CAST(credentials AS TEXT) = $5
 			AND proxy_id IS $6
-			AND COALESCE(extra -> 'upstream_billing_probe', 'null') = $7
-			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null') = $8
-			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null') = $9
+			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null') = $7
+			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null') = $8
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, time.Now())
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, time.Now())
 	if err != nil {
 		return err
 	}
@@ -2979,6 +3009,23 @@ func canonicalizeProbeSnapshotJSON(extra map[string]any) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(&snap)
+}
+
+// canonicalProbeSnapshotText 把数据库存储的快照文本规范化为结构体字段序，
+// 与 canonicalizeProbeSnapshotJSON 的输出可直接做字符串比较。
+func canonicalProbeSnapshotText(stored string) (string, error) {
+	if stored == "" || stored == "null" {
+		return "null", nil
+	}
+	var snap service.UpstreamBillingProbeSnapshot
+	if err := json.Unmarshal([]byte(stored), &snap); err != nil {
+		return "", err
+	}
+	canon, err := json.Marshal(&snap)
+	if err != nil {
+		return "", err
+	}
+	return string(canon), nil
 }
 
 func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, account *service.Account) (bool, error) {
