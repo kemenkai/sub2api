@@ -361,7 +361,7 @@ func lockOllamaCloudUsageGroup(
 			id = $2
 				AND platform = $3
 				AND type = $4
-				AND credentials = $5
+				AND CAST(credentials AS TEXT) = $5
 				AND proxy_id IS $6,
 			COALESCE(extra -> 'ollama_cloud_usage_session', 'null'),
 			COALESCE(extra -> 'ollama_cloud_usage_auto_refresh', 'null'),

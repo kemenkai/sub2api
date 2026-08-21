@@ -647,7 +647,7 @@ func lockAndMergeAccountProbeExtra(
 		SELECT
 			platform = $2
 			AND type = $3
-			AND credentials = $4
+			AND CAST(credentials AS TEXT) = $4
 			AND proxy_id IS $5,
 			COALESCE(
 				platform IN ('openai', 'anthropic')
@@ -1589,7 +1589,7 @@ func (r *accountRepository) SetGrokCredentialErrorIfMatch(
 			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $10)
 			AND (a.overload_until IS NULL OR a.overload_until <= $10)
 			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > $10)
-			AND a.credentials = $7
+			AND CAST(a.credentials AS TEXT) = $7
 			AND a.proxy_id IS $8
 			AND ($2 <> $9 OR (
 				a.proxy_id IS NOT NULL AND NOT EXISTS (
@@ -1639,7 +1639,7 @@ func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7
+			AND CAST(a.credentials AS TEXT) = $7
 			AND NULLIF(TRIM(a.credentials->>'refresh_token'), '') IS NULL
 		RETURNING a.id
 	`,
@@ -1694,7 +1694,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 			AND a.deleted_at IS NULL
 			AND a.platform = $3
 			AND a.type = $4
-			AND a.credentials = $5
+			AND CAST(a.credentials AS TEXT) = $5
 			AND a.proxy_id IS $6
 		RETURNING a.id
 	`,
@@ -1746,7 +1746,7 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7
+			AND CAST(a.credentials AS TEXT) = $7
 			AND a.proxy_id IS $8
 		RETURNING a.id
 	`,
@@ -1799,7 +1799,7 @@ func (r *accountRepository) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnc
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7
+			AND CAST(a.credentials AS TEXT) = $7
 			AND a.proxy_id IS $8
 			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1)
 		RETURNING a.id
@@ -2512,7 +2512,7 @@ func (r *accountRepository) SetGrokCredentialTempUnschedulableIfMatch(
 			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $9)
 			AND (a.overload_until IS NULL OR a.overload_until <= $9)
 			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > $9)
-			AND a.credentials = $7
+			AND CAST(a.credentials AS TEXT) = $7
 			AND a.proxy_id IS $8
 		RETURNING a.id
 	`, []any{until, reason, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
@@ -2938,7 +2938,7 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		WHERE id = $2
 			AND platform = $3
 			AND type = $4
-			AND credentials = $5
+			AND CAST(credentials AS TEXT) = $5
 			AND proxy_id IS $6
 			AND COALESCE(extra -> 'upstream_billing_probe', 'null') = $7
 			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null') = $8
