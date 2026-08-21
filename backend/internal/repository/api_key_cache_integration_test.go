@@ -1,127 +1,102 @@
-//go:build integration
-
 package repository
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
 )
 
-type ApiKeyCacheSuite struct {
-	IntegrationRedisSuite
+// 原为 Redis 集成测试（IntegrationRedisSuite）；单进程内存实现后改为纯单元语义测试。
+
+func TestAPIKeyCacheCreateAttemptCount(t *testing.T) {
+	t.Run("missing_key_returns_zero_nil", func(t *testing.T) {
+		cache := NewAPIKeyCache(NewMemoryStore())
+
+		count, err := cache.GetCreateAttemptCount(context.Background(), 1)
+
+		require.NoError(t, err, "expected nil error for missing key")
+		require.Equal(t, 0, count, "expected zero count for missing key")
+	})
+
+	t.Run("increment_increases_count_and_sets_ttl", func(t *testing.T) {
+		cache := NewAPIKeyCache(NewMemoryStore()).(*apiKeyCache)
+		ctx := context.Background()
+		userID := int64(1)
+
+		require.NoError(t, cache.IncrementCreateAttemptCount(ctx, userID), "IncrementCreateAttemptCount")
+		require.NoError(t, cache.IncrementCreateAttemptCount(ctx, userID), "IncrementCreateAttemptCount 2")
+
+		count, err := cache.GetCreateAttemptCount(ctx, userID)
+		require.NoError(t, err, "GetCreateAttemptCount")
+		require.Equal(t, 2, count, "count mismatch")
+
+		_, expiresAt, found := cache.store.c.GetWithExpiration(apiKeyRateLimitKey(userID))
+		require.True(t, found, "expected rate limit key to exist")
+		ttl := time.Until(expiresAt)
+		require.Greater(t, ttl, apiKeyRateLimitDuration-time.Minute, "expected TTL close to 24h")
+		require.LessOrEqual(t, ttl, apiKeyRateLimitDuration)
+	})
+
+	t.Run("delete_removes_key", func(t *testing.T) {
+		cache := NewAPIKeyCache(NewMemoryStore())
+		ctx := context.Background()
+		userID := int64(1)
+
+		require.NoError(t, cache.IncrementCreateAttemptCount(ctx, userID))
+		require.NoError(t, cache.DeleteCreateAttemptCount(ctx, userID), "DeleteCreateAttemptCount")
+
+		count, err := cache.GetCreateAttemptCount(ctx, userID)
+		require.NoError(t, err, "expected nil error after delete")
+		require.Equal(t, 0, count, "expected zero count after delete")
+	})
 }
 
-func (s *ApiKeyCacheSuite) TestCreateAttemptCount() {
-	tests := []struct {
-		name string
-		fn   func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache)
-	}{
-		{
-			name: "missing_key_returns_zero_nil",
-			fn: func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache) {
-				userID := int64(1)
+func TestAPIKeyCacheDailyUsage(t *testing.T) {
+	t.Run("increment_increases_count", func(t *testing.T) {
+		cache := NewAPIKeyCache(NewMemoryStore()).(*apiKeyCache)
+		ctx := context.Background()
+		dailyKey := "daily:sk-test"
 
-				count, err := cache.GetCreateAttemptCount(ctx, userID)
+		require.NoError(t, cache.IncrementDailyUsage(ctx, dailyKey), "IncrementDailyUsage")
+		require.NoError(t, cache.IncrementDailyUsage(ctx, dailyKey), "IncrementDailyUsage 2")
 
-				require.NoError(s.T(), err, "expected nil error for missing key")
-				require.Equal(s.T(), 0, count, "expected zero count for missing key")
-			},
-		},
-		{
-			name: "increment_increases_count_and_sets_ttl",
-			fn: func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache) {
-				userID := int64(1)
-				key := fmt.Sprintf("%s%d", apiKeyRateLimitKeyPrefix, userID)
+		require.Equal(t, int64(2), cache.store.GetInt(dailyKey), "expected daily usage=2")
+	})
 
-				require.NoError(s.T(), cache.IncrementCreateAttemptCount(ctx, userID), "IncrementCreateAttemptCount")
-				require.NoError(s.T(), cache.IncrementCreateAttemptCount(ctx, userID), "IncrementCreateAttemptCount 2")
+	t.Run("set_expiry_sets_ttl", func(t *testing.T) {
+		cache := NewAPIKeyCache(NewMemoryStore()).(*apiKeyCache)
+		ctx := context.Background()
+		dailyKey := "daily:sk-test-expiry"
 
-				count, err := cache.GetCreateAttemptCount(ctx, userID)
-				require.NoError(s.T(), err, "GetCreateAttemptCount")
-				require.Equal(s.T(), 2, count, "count mismatch")
+		require.NoError(t, cache.IncrementDailyUsage(ctx, dailyKey))
+		require.NoError(t, cache.SetDailyUsageExpiry(ctx, dailyKey, 1*time.Hour), "SetDailyUsageExpiry")
 
-				ttl, err := rdb.TTL(ctx, key).Result()
-				require.NoError(s.T(), err, "TTL")
-				s.AssertTTLWithin(ttl, 1*time.Second, apiKeyRateLimitDuration)
-			},
-		},
-		{
-			name: "delete_removes_key",
-			fn: func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache) {
-				userID := int64(1)
-
-				require.NoError(s.T(), cache.IncrementCreateAttemptCount(ctx, userID))
-				require.NoError(s.T(), cache.DeleteCreateAttemptCount(ctx, userID), "DeleteCreateAttemptCount")
-
-				count, err := cache.GetCreateAttemptCount(ctx, userID)
-				require.NoError(s.T(), err, "expected nil error after delete")
-				require.Equal(s.T(), 0, count, "expected zero count after delete")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			// 每个 case 重新获取隔离资源
-			rdb := testRedis(s.T())
-			cache := &apiKeyCache{rdb: rdb}
-			ctx := context.Background()
-
-			tt.fn(ctx, rdb, cache)
-		})
-	}
+		_, expiresAt, found := cache.store.c.GetWithExpiration(dailyKey)
+		require.True(t, found, "expected daily key to exist")
+		require.False(t, expiresAt.IsZero(), "expected ttl to be set")
+		require.Greater(t, time.Until(expiresAt), time.Duration(0), "expected ttl > 0")
+	})
 }
 
-func (s *ApiKeyCacheSuite) TestDailyUsage() {
-	tests := []struct {
-		name string
-		fn   func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache)
-	}{
-		{
-			name: "increment_increases_count",
-			fn: func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache) {
-				dailyKey := "daily:sk-test"
+func TestAPIKeyCacheAuthCache(t *testing.T) {
+	cache := NewAPIKeyCache(NewMemoryStore())
+	ctx := context.Background()
 
-				require.NoError(s.T(), cache.IncrementDailyUsage(ctx, dailyKey), "IncrementDailyUsage")
-				require.NoError(s.T(), cache.IncrementDailyUsage(ctx, dailyKey), "IncrementDailyUsage 2")
+	_, err := cache.GetAuthCache(ctx, "missing")
+	require.Error(t, err, "expected miss error for absent key")
 
-				n, err := rdb.Get(ctx, dailyKey).Int()
-				require.NoError(s.T(), err, "Get dailyKey")
-				require.Equal(s.T(), 2, n, "expected daily usage=2")
-			},
-		},
-		{
-			name: "set_expiry_sets_ttl",
-			fn: func(ctx context.Context, rdb *redis.Client, cache *apiKeyCache) {
-				dailyKey := "daily:sk-test-expiry"
+	entry := &service.APIKeyAuthCacheEntry{Snapshot: &service.APIKeyAuthSnapshot{APIKeyID: 42}}
+	require.NoError(t, cache.SetAuthCache(ctx, "k1", entry, time.Minute))
 
-				require.NoError(s.T(), cache.IncrementDailyUsage(ctx, dailyKey))
-				require.NoError(s.T(), cache.SetDailyUsageExpiry(ctx, dailyKey, 1*time.Hour), "SetDailyUsageExpiry")
+	got, err := cache.GetAuthCache(ctx, "k1")
+	require.NoError(t, err)
+	require.NotNil(t, got.Snapshot)
+	require.Equal(t, int64(42), got.Snapshot.APIKeyID)
 
-				ttl, err := rdb.TTL(ctx, dailyKey).Result()
-				require.NoError(s.T(), err, "TTL dailyKey")
-				require.Greater(s.T(), ttl, time.Duration(0), "expected ttl > 0")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		s.Run(tt.name, func() {
-			rdb := testRedis(s.T())
-			cache := &apiKeyCache{rdb: rdb}
-			ctx := context.Background()
-
-			tt.fn(ctx, rdb, cache)
-		})
-	}
-}
-
-func TestApiKeyCacheSuite(t *testing.T) {
-	suite.Run(t, new(ApiKeyCacheSuite))
+	require.NoError(t, cache.DeleteAuthCache(ctx, "k1"))
+	_, err = cache.GetAuthCache(ctx, "k1")
+	require.Error(t, err, "expected miss error after delete")
 }

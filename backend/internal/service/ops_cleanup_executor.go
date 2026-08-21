@@ -94,9 +94,12 @@ func deleteOldRowsByID(
 		batchSize = opsCleanupBatchSize
 	}
 
+	// castDate：目标列是 'YYYY-MM-DD' TEXT（如 ops_metrics_daily.bucket_date），
+	// 直接传日期文本（原 PG 写法 $1::date 会截断到日界）。
 	where := fmt.Sprintf("%s < $1", timeColumn)
+	cutoffArg := any(cutoff)
 	if castCutoffToDate {
-		where = fmt.Sprintf("%s < $1::date", timeColumn)
+		cutoffArg = cutoff.UTC().Format("2006-01-02")
 	}
 
 	q := fmt.Sprintf(`
@@ -112,7 +115,7 @@ WHERE id IN (SELECT id FROM batch)
 
 	var total int64
 	for {
-		res, err := db.ExecContext(ctx, q, cutoff, batchSize)
+		res, err := db.ExecContext(ctx, q, cutoffArg, batchSize)
 		if err != nil {
 			if isMissingRelationError(err) {
 				return total, nil
@@ -131,7 +134,7 @@ WHERE id IN (SELECT id FROM batch)
 	return total, nil
 }
 
-// truncateOpsTable 用 TRUNCATE TABLE 清空指定表，先 SELECT COUNT(*) 取得清空前行数用于 heartbeat。
+// truncateOpsTable 清空指定表（SQLite 无 TRUNCATE，用 DELETE FROM），先 SELECT COUNT(*) 取得清空前行数用于 heartbeat。
 func truncateOpsTable(ctx context.Context, db *sql.DB, table string) (int64, error) {
 	if db == nil {
 		return 0, nil
@@ -146,7 +149,7 @@ func truncateOpsTable(ctx context.Context, db *sql.DB, table string) (int64, err
 	if count == 0 {
 		return 0, nil
 	}
-	if _, err := db.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s", table)); err != nil {
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s", table)); err != nil {
 		if isMissingRelationError(err) {
 			return 0, nil
 		}
@@ -155,10 +158,13 @@ func truncateOpsTable(ctx context.Context, db *sql.DB, table string) (int64, err
 	return count, nil
 }
 
+// isMissingRelationError 识别"表不存在"错误（PG: relation ... does not exist；
+// SQLite: no such table: ...），清理任务对尚未创建的表直接跳过。
 func isMissingRelationError(err error) bool {
 	if err == nil {
 		return false
 	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "does not exist") && strings.Contains(s, "relation")
+	return (strings.Contains(s, "does not exist") && strings.Contains(s, "relation")) ||
+		strings.Contains(s, "no such table")
 }

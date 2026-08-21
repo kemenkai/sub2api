@@ -10,72 +10,63 @@ import (
 	ippkg "github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func TestWindowTTLMillis(t *testing.T) {
-	require.Equal(t, int64(1), windowTTLMillis(500*time.Microsecond))
-	require.Equal(t, int64(1), windowTTLMillis(1500*time.Microsecond))
-	require.Equal(t, int64(2), windowTTLMillis(2500*time.Microsecond))
-}
-
-func TestRateLimiterFailureModes(t *testing.T) {
+func TestRateLimiterSuccessAndLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	rdb := redis.NewClient(&redis.Options{
-		Addr:         "127.0.0.1:1",
-		DialTimeout:  50 * time.Millisecond,
-		ReadTimeout:  50 * time.Millisecond,
-		WriteTimeout: 50 * time.Millisecond,
-	})
-	t.Cleanup(func() {
-		_ = rdb.Close()
-	})
+	limiter := NewRateLimiter(NewRateLimitStore())
 
-	limiter := NewRateLimiter(rdb)
-
-	failOpenRouter := gin.New()
-	failOpenRouter.Use(limiter.Limit("test", 1, time.Second))
-	failOpenRouter.GET("/test", func(c *gin.Context) {
+	router := gin.New()
+	router.Use(limiter.Limit("test", 1, time.Second))
+	router.GET("/test", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	recorder := httptest.NewRecorder()
-	failOpenRouter.ServeHTTP(recorder, req)
+	router.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusOK, recorder.Code)
-
-	failCloseRouter := gin.New()
-	failCloseRouter.Use(limiter.LimitWithOptions("test", 1, time.Second, RateLimitOptions{
-		FailureMode: RateLimitFailClose,
-	}))
-	failCloseRouter.GET("/test", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
 
 	req = httptest.NewRequest(http.MethodGet, "/test", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	recorder = httptest.NewRecorder()
-	failCloseRouter.ServeHTTP(recorder, req)
+	router.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+}
+
+func TestRateLimiterFailureModesBothEnforceLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 内存实现无存储故障，fail-open / fail-close 均正常执行限流判定。
+	for _, mode := range []RateLimitFailureMode{RateLimitFailOpen, RateLimitFailClose} {
+		limiter := NewRateLimiter(NewRateLimitStore())
+		router := gin.New()
+		router.Use(limiter.LimitWithOptions("mode", 1, time.Second, RateLimitOptions{FailureMode: mode}))
+		router.GET("/test", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code)
+
+		req = httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+	}
 }
 
 func TestRateLimiterDifferentIPsIndependent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	callCounts := make(map[string]int64)
-	originalRun := rateLimitRun
-	rateLimitRun = func(ctx context.Context, client *redis.Client, key string, windowMillis int64) (int64, bool, error) {
-		callCounts[key]++
-		return callCounts[key], false, nil
-	}
-	t.Cleanup(func() {
-		rateLimitRun = originalRun
-	})
-
-	limiter := NewRateLimiter(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}))
+	limiter := NewRateLimiter(NewRateLimitStore())
 
 	router := gin.New()
 	router.Use(limiter.Limit("api", 1, time.Second))
@@ -106,54 +97,27 @@ func TestRateLimiterDifferentIPsIndependent(t *testing.T) {
 }
 
 func TestRateLimiterAllow(t *testing.T) {
-	originalRun := rateLimitRun
-	var gotKey string
-	count := int64(0)
-	rateLimitRun = func(ctx context.Context, client *redis.Client, key string, windowMillis int64) (int64, bool, error) {
-		gotKey = key
-		count++
-		return count, false, nil
-	}
-	t.Cleanup(func() {
-		rateLimitRun = originalRun
-	})
-
-	// PTTL 走真实客户端（不可达地址）→ 失败后 RetryAfter 应回退为完整窗口
-	limiter := NewRateLimiter(redis.NewClient(&redis.Options{
-		Addr:         "127.0.0.1:1",
-		DialTimeout:  50 * time.Millisecond,
-		ReadTimeout:  50 * time.Millisecond,
-		WriteTimeout: 50 * time.Millisecond,
-	}))
+	limiter := NewRateLimiter(NewRateLimitStore())
 
 	res, err := limiter.Allow(context.Background(), "panel:global:user:42", 1, time.Minute)
 	require.NoError(t, err)
 	require.True(t, res.Allowed)
 	require.Equal(t, int64(1), res.Count)
 	require.Zero(t, res.RetryAfter)
-	require.Equal(t, "rate_limit:panel:global:user:42", gotKey)
 
 	res, err = limiter.Allow(context.Background(), "panel:global:user:42", 1, time.Minute)
 	require.NoError(t, err)
 	require.False(t, res.Allowed)
 	require.Equal(t, int64(2), res.Count)
-	require.Equal(t, time.Minute, res.RetryAfter)
+	// RetryAfter 为窗口剩余时间：大于 0 且不超过完整窗口
+	require.Greater(t, res.RetryAfter, time.Duration(0))
+	require.LessOrEqual(t, res.RetryAfter, time.Minute)
 }
 
 func TestRateLimiterHonorsForwardedIPSnapshot(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	callCounts := make(map[string]int64)
-	originalRun := rateLimitRun
-	rateLimitRun = func(ctx context.Context, client *redis.Client, key string, windowMillis int64) (int64, bool, error) {
-		callCounts[key]++
-		return callCounts[key], false, nil
-	}
-	t.Cleanup(func() {
-		rateLimitRun = originalRun
-	})
-
-	limiter := NewRateLimiter(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}))
+	limiter := NewRateLimiter(NewRateLimitStore())
 
 	router := gin.New()
 	// 模拟 SessionBindingContext：开启转发 IP 兼容模式快照
@@ -181,46 +145,44 @@ func TestRateLimiterHonorsForwardedIPSnapshot(t *testing.T) {
 	require.Equal(t, http.StatusOK, send("198.51.100.2"))
 	// 同一真实客户端第二次请求应被限流
 	require.Equal(t, http.StatusTooManyRequests, send("198.51.100.1"))
-
-	require.Contains(t, callCounts, "rate_limit:fwd:198.51.100.1")
-	require.Contains(t, callCounts, "rate_limit:fwd:198.51.100.2")
 }
 
-func TestRateLimiterSuccessAndLimit(t *testing.T) {
-	gin.SetMode(gin.TestMode)
+// TestRateLimiterWindowTTLNotRefreshed 固定窗口语义：窗口 TTL 只在首次计数时设置，
+// 窗口内的后续请求不续期。
+func TestRateLimiterWindowTTLNotRefreshed(t *testing.T) {
+	store := NewRateLimitStore()
+	limiter := NewRateLimiter(store)
 
-	originalRun := rateLimitRun
-	counts := []int64{1, 2}
-	callIndex := 0
-	rateLimitRun = func(ctx context.Context, client *redis.Client, key string, windowMillis int64) (int64, bool, error) {
-		if callIndex >= len(counts) {
-			return counts[len(counts)-1], false, nil
-		}
-		value := counts[callIndex]
-		callIndex++
-		return value, false, nil
-	}
-	t.Cleanup(func() {
-		rateLimitRun = originalRun
-	})
+	_, err := limiter.Allow(context.Background(), "ttl-test", 10, 200*time.Millisecond)
+	require.NoError(t, err)
 
-	limiter := NewRateLimiter(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}))
+	windows := store.windows
+	expireAtBefore := windows[limiter.prefix+"ttl-test"].expireAt
 
-	router := gin.New()
-	router.Use(limiter.Limit("test", 1, time.Second))
-	router.GET("/test", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
+	time.Sleep(50 * time.Millisecond)
 
-	req := httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.RemoteAddr = "127.0.0.1:1234"
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, req)
-	require.Equal(t, http.StatusOK, recorder.Code)
+	_, err = limiter.Allow(context.Background(), "ttl-test", 10, 200*time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, windows[limiter.prefix+"ttl-test"].expireAt.Equal(expireAtBefore),
+		"窗口内再次计数不得续期")
+}
 
-	req = httptest.NewRequest(http.MethodGet, "/test", nil)
-	req.RemoteAddr = "127.0.0.1:1234"
-	recorder = httptest.NewRecorder()
-	router.ServeHTTP(recorder, req)
-	require.Equal(t, http.StatusTooManyRequests, recorder.Code)
+// TestRateLimiterWindowResetAfterExpiry 窗口过期后计数重置，限流解除。
+func TestRateLimiterWindowResetAfterExpiry(t *testing.T) {
+	limiter := NewRateLimiter(NewRateLimitStore())
+
+	res, err := limiter.Allow(context.Background(), "expire-test", 1, 100*time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, res.Allowed)
+
+	res, err = limiter.Allow(context.Background(), "expire-test", 1, 100*time.Millisecond)
+	require.NoError(t, err)
+	require.False(t, res.Allowed)
+
+	time.Sleep(150 * time.Millisecond)
+
+	res, err = limiter.Allow(context.Background(), "expire-test", 1, 100*time.Millisecond)
+	require.NoError(t, err)
+	require.True(t, res.Allowed, "窗口过期后应重新放行")
+	require.Equal(t, int64(1), res.Count)
 }

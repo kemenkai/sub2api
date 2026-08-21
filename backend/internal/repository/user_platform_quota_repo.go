@@ -10,7 +10,6 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/userplatformquota"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
-	"github.com/lib/pq"
 )
 
 // UserPlatformQuotaRecord 是 repository 层的传输结构体，
@@ -169,8 +168,8 @@ func (r *userPlatformQuotaRepository) ListByUser(ctx context.Context, userID int
 
 // IncrementUsageWithReset 原子累加 cost 到 (user, platform) 三个窗口的 *_usage_usd。
 // 行为：
-//   - 若记录存在：在事务内 SELECT FOR UPDATE，按 (prev_window_start vs current_window_start)
-//     判断是否需要重置（不同 = 重置为 cost；相同 = 累加 cost）
+//   - 若记录存在：在事务内读出当前行（SQLite 单写者串行化，无需行锁），按
+//     (prev_window_start vs current_window_start) 判断是否需要重置（不同 = 重置为 cost；相同 = 累加 cost）
 //   - 若记录不存在（fail-open create 分支）：插入新记录，**limit 字段保留 nil（无限制）**
 //     —— 这是预期行为：billing 链路不能因 quota 表缺失而阻断请求，未注册路径
 //     的用户 quota 默认放行，由调度层指标观测 + 后台对账补建 limit
@@ -178,18 +177,18 @@ func (r *userPlatformQuotaRepository) ListByUser(ctx context.Context, userID int
 // 上层正常路径（注册时 BulkInsertInitial）保证 limit 在记录创建时就被写入。
 func (r *userPlatformQuotaRepository) IncrementUsageWithReset(ctx context.Context, userID int64, platform string, cost float64, now time.Time) error {
 	return r.withTx(ctx, func(txCtx context.Context, txClient *dbent.Client) error {
+		// SQLite 单写者串行化，无需 SELECT FOR UPDATE（原 PG 的 .ForUpdate() 已移除）。
 		existing, err := txClient.UserPlatformQuota.Query().
 			Where(
 				userplatformquota.UserIDEQ(userID),
 				userplatformquota.PlatformEQ(platform),
 				userplatformquota.DeletedAtIsNil(),
 			).
-			ForUpdate().
 			Only(txCtx)
 		if dbent.IsNotFound(err) {
 			// fail-open 建行：limit_* 保留 NULL（无限额）。
 			// 用 ON CONFLICT DO UPDATE 累加，而非裸 INSERT：并发下另一请求可能在本事务
-			// SELECT FOR UPDATE 之后、INSERT 之前刚建行，裸 INSERT 会撞 partial unique index
+			// 读出未命中之后、INSERT 之前刚建行，裸 INSERT 会撞 partial unique index
 			// 致事务回滚、本次 cost 丢失；DO UPDATE 把 cost 累加到既有 usage 上。
 			// 写法与本文件 insertLimitsRow / BulkInsertInitial 的 ON CONFLICT 一致。
 			const insertSQL = `INSERT INTO user_platform_quotas
@@ -437,7 +436,7 @@ func insertLimitsRow(ctx context.Context, client *dbent.Client, userID int64, re
 	return nil
 }
 
-// batchRows 是 BatchSnapshotUsage 每批最大行数（9 参/行 × 6000 ≈ 54000 参,低于 Postgres 65535 上限）。
+// batchRows 是 BatchSnapshotUsage 每批最大行数（9 参/行 × 6000 ≈ 54000 参，低于 SQLite 250000 变量上限）。
 const batchRows = 6000
 
 // BatchSnapshotUsage 用一条多行 UPSERT 把整批 usage 以绝对值覆盖写入（非累加）。
@@ -497,8 +496,7 @@ func (r *userPlatformQuotaRepository) BatchSnapshotUsage(ctx context.Context, sn
 				"  updated_at           = EXCLUDED.updated_at")
 
 		if _, err := client.ExecContext(ctx, sb.String(), args...); err != nil {
-			var pqErr *pq.Error
-			if errors.As(err, &pqErr) && pqErr.Code == "23503" {
+			if isForeignKeyConstraintViolation(err) {
 				return ErrUserPlatformQuotaFKViolation
 			}
 			return err

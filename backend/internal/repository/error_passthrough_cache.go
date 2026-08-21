@@ -9,25 +9,33 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
-	errorPassthroughCacheKey  = "error_passthrough_rules"
-	errorPassthroughPubSubKey = "error_passthrough_rules_updated"
-	errorPassthroughCacheTTL  = 24 * time.Hour
+	errorPassthroughCacheKey = "error_passthrough_rules"
+	errorPassthroughCacheTTL = 24 * time.Hour
 )
 
+// errorPassthroughCache 错误透传规则缓存（进程内实现）。
+//
+// 单机单进程语义说明：
+//   - 原 Redis pub/sub 跨实例广播退化为进程内订阅列表：NotifyUpdate 直接调用
+//     本进程内所有 SubscribeUpdates 注册的 handler，单进程下与广播语义等价。
 type errorPassthroughCache struct {
-	rdb        *redis.Client
+	store      *memoryStore
 	localCache []*model.ErrorPassthroughRule
 	localMu    sync.RWMutex
+
+	subsMu sync.Mutex
+	nextID int64
+	subs   map[int64]func()
 }
 
 // NewErrorPassthroughCache 创建错误透传规则缓存
-func NewErrorPassthroughCache(rdb *redis.Client) service.ErrorPassthroughCache {
+func NewErrorPassthroughCache(store *memoryStore) service.ErrorPassthroughCache {
 	return &errorPassthroughCache{
-		rdb: rdb,
+		store: store,
+		subs:  make(map[int64]func()),
 	}
 }
 
@@ -42,17 +50,14 @@ func (c *errorPassthroughCache) Get(ctx context.Context) ([]*model.ErrorPassthro
 	}
 	c.localMu.RUnlock()
 
-	// 从 Redis 获取
-	data, err := c.rdb.Get(ctx, errorPassthroughCacheKey).Bytes()
-	if err != nil {
-		if err != redis.Nil {
-			log.Printf("[ErrorPassthroughCache] Failed to get from Redis: %v", err)
-		}
+	// 从进程内存储获取
+	data, found := c.store.Get(errorPassthroughCacheKey)
+	if !found {
 		return nil, false
 	}
 
 	var rules []*model.ErrorPassthroughRule
-	if err := json.Unmarshal(data, &rules); err != nil {
+	if err := json.Unmarshal([]byte(data), &rules); err != nil {
 		log.Printf("[ErrorPassthroughCache] Failed to unmarshal rules: %v", err)
 		return nil, false
 	}
@@ -72,9 +77,7 @@ func (c *errorPassthroughCache) Set(ctx context.Context, rules []*model.ErrorPas
 		return err
 	}
 
-	if err := c.rdb.Set(ctx, errorPassthroughCacheKey, data, errorPassthroughCacheTTL).Err(); err != nil {
-		return err
-	}
+	c.store.Set(errorPassthroughCacheKey, string(data), errorPassthroughCacheTTL)
 
 	// 更新本地缓存
 	c.localMu.Lock()
@@ -91,38 +94,46 @@ func (c *errorPassthroughCache) Invalidate(ctx context.Context) error {
 	c.localCache = nil
 	c.localMu.Unlock()
 
-	// 清除 Redis 缓存
-	return c.rdb.Del(ctx, errorPassthroughCacheKey).Err()
+	// 清除进程内存储缓存
+	c.store.Delete(errorPassthroughCacheKey)
+	return nil
 }
 
-// NotifyUpdate 通知其他实例刷新缓存
+// NotifyUpdate 通知所有订阅者刷新缓存（单进程：直接调用已注册的 handler）
 func (c *errorPassthroughCache) NotifyUpdate(ctx context.Context) error {
-	return c.rdb.Publish(ctx, errorPassthroughPubSubKey, "refresh").Err()
+	c.subsMu.Lock()
+	subs := make([]func(), 0, len(c.subs))
+	for _, handler := range c.subs {
+		subs = append(subs, handler)
+	}
+	c.subsMu.Unlock()
+
+	for _, handler := range subs {
+		handler()
+	}
+	return nil
 }
 
-// SubscribeUpdates 订阅缓存更新通知
+// SubscribeUpdates 订阅缓存更新通知（ctx 取消后自动退订）
 func (c *errorPassthroughCache) SubscribeUpdates(ctx context.Context, handler func()) {
+	c.subsMu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.subs[id] = func() {
+		// 清除本地缓存，下次访问时会从进程内存储或数据库重新加载
+		c.localMu.Lock()
+		c.localCache = nil
+		c.localMu.Unlock()
+
+		// 调用处理函数
+		handler()
+	}
+	c.subsMu.Unlock()
+
 	go func() {
-		sub := c.rdb.Subscribe(ctx, errorPassthroughPubSubKey)
-		defer func() { _ = sub.Close() }()
-
-		ch := sub.Channel()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case msg := <-ch:
-				if msg == nil {
-					return
-				}
-				// 清除本地缓存，下次访问时会从 Redis 或数据库重新加载
-				c.localMu.Lock()
-				c.localCache = nil
-				c.localMu.Unlock()
-
-				// 调用处理函数
-				handler()
-			}
-		}
+		<-ctx.Done()
+		c.subsMu.Lock()
+		delete(c.subs, id)
+		c.subsMu.Unlock()
 	}()
 }

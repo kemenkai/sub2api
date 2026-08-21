@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +14,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorhistory"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
@@ -300,15 +300,19 @@ func (r *channelMonitorRepository) ListHistory(ctx context.Context, monitorID in
 
 // ---------- 用户视图聚合（原生 SQL） ----------
 
-// ListLatestPerModel 用 DISTINCT ON 取每个 (monitor_id, model) 的最近一条记录。
-// 借助 (monitor_id, model, checked_at DESC) 索引可走 Index Scan。
+// ListLatestPerModel 取每个 (monitor_id, model) 的最近一条记录。
+// 用 ROW_NUMBER 窗口模拟 PG 的 DISTINCT ON（SQLite 不支持 DISTINCT ON）。
 func (r *channelMonitorRepository) ListLatestPerModel(ctx context.Context, monitorID int64) ([]*service.ChannelMonitorLatest, error) {
 	const q = `
-		SELECT DISTINCT ON (model)
-		    model, status, latency_ms, ping_latency_ms, checked_at
-		FROM channel_monitor_histories
-		WHERE monitor_id = $1
-		ORDER BY model, checked_at DESC
+		SELECT model, status, latency_ms, ping_latency_ms, checked_at
+		FROM (
+		    SELECT model, status, latency_ms, ping_latency_ms, checked_at,
+		           ROW_NUMBER() OVER (PARTITION BY model ORDER BY checked_at DESC) AS rn
+		    FROM channel_monitor_histories
+		    WHERE monitor_id = $1
+		)
+		WHERE rn = 1
+		ORDER BY model
 	`
 	rows, err := r.db.QueryContext(ctx, q, monitorID)
 	if err != nil {
@@ -369,14 +373,15 @@ func (r *channelMonitorRepository) ComputeAvailability(ctx context.Context, moni
 		       COUNT(*)                                                             AS total,
 		       COUNT(*) FILTER (WHERE status IN ('operational','degraded'))         AS ok,
 		       CASE WHEN COUNT(latency_ms) > 0
-		            THEN SUM(latency_ms) FILTER (WHERE latency_ms IS NOT NULL)::float8 / COUNT(latency_ms)
+		            THEN CAST(SUM(latency_ms) FILTER (WHERE latency_ms IS NOT NULL) AS REAL) / COUNT(latency_ms)
 		            ELSE NULL END                                                   AS avg_latency_ms
 		FROM channel_monitor_histories
 		WHERE monitor_id = $1
-		  AND checked_at >= NOW() - ($2::int || ' days')::interval
+		  AND checked_at >= $2
 		GROUP BY model
 	`
-	rows, err := r.db.QueryContext(ctx, q, monitorID, windowDays)
+	cutoff := time.Now().UTC().AddDate(0, 0, -windowDays)
+	rows, err := r.db.QueryContext(ctx, q, monitorID, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("query availability: %w", err)
 	}
@@ -418,20 +423,30 @@ func finalizeAvailabilityRow(row *service.ChannelMonitorAvailability, avgLatency
 }
 
 // ListLatestForMonitorIDs 一次性查询多个监控的"每个 (monitor_id, model) 最近一条"记录。
-// 利用 PG 的 DISTINCT ON 特性，借助 (monitor_id, model, checked_at DESC) 索引可走 Index Scan。
+// 用 ROW_NUMBER 窗口模拟 PG 的 DISTINCT ON（SQLite 不支持 DISTINCT ON）。
 func (r *channelMonitorRepository) ListLatestForMonitorIDs(ctx context.Context, ids []int64) (map[int64][]*service.ChannelMonitorLatest, error) {
 	out := make(map[int64][]*service.ChannelMonitorLatest, len(ids))
 	if len(ids) == 0 {
 		return out, nil
 	}
-	const q = `
-		SELECT DISTINCT ON (monitor_id, model)
-		    monitor_id, model, status, latency_ms, ping_latency_ms, checked_at, quota
-		FROM channel_monitor_histories
-		WHERE monitor_id = ANY($1)
-		ORDER BY monitor_id, model, checked_at DESC
+	args := make([]any, 0, len(ids))
+	placeholders := make([]string, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+		placeholders = append(placeholders, "$"+strconv.Itoa(len(args)))
+	}
+	q := `
+		SELECT monitor_id, model, status, latency_ms, ping_latency_ms, checked_at, quota
+		FROM (
+		    SELECT monitor_id, model, status, latency_ms, ping_latency_ms, checked_at, quota,
+		           ROW_NUMBER() OVER (PARTITION BY monitor_id, model ORDER BY checked_at DESC) AS rn
+		    FROM channel_monitor_histories
+		    WHERE monitor_id IN (` + strings.Join(placeholders, ",") + `)
+		)
+		WHERE rn = 1
+		ORDER BY monitor_id, model
 	`
-	rows, err := r.db.QueryContext(ctx, q, pq.Array(ids))
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query latest batch: %w", err)
 	}
@@ -476,11 +491,21 @@ func (r *channelMonitorRepository) ListRecentHistoryForMonitors(
 	}
 	perMonitorLimit = clampTimelineLimit(perMonitorLimit)
 
-	const q = `
-		WITH targets AS (
-		    SELECT unnest($1::bigint[]) AS monitor_id,
-		           unnest($2::text[])   AS model
-		),
+	// SQLite 不支持 unnest(数组)：用 UNION ALL 字面量构造 (monitor_id, model) 白名单 CTE。
+	var targetsSB strings.Builder
+	targetsSB.WriteString("WITH targets(monitor_id, model) AS (")
+	args := make([]any, 0, len(pairIDs)*2+1)
+	for i := range pairIDs {
+		if i > 0 {
+			targetsSB.WriteString(" UNION ALL ")
+		}
+		args = append(args, pairIDs[i], pairModels[i])
+		fmt.Fprintf(&targetsSB, "SELECT $%d, $%d", len(args)-1, len(args))
+	}
+	targetsSB.WriteString(")")
+	args = append(args, perMonitorLimit)
+
+	q := targetsSB.String() + `,
 		ranked AS (
 		    SELECT h.monitor_id,
 		           h.status,
@@ -494,10 +519,10 @@ func (r *channelMonitorRepository) ListRecentHistoryForMonitors(
 		)
 		SELECT monitor_id, status, latency_ms, ping_latency_ms, checked_at
 		FROM ranked
-		WHERE rn <= $3
+		WHERE rn <= $` + strconv.Itoa(len(args)) + `
 		ORDER BY monitor_id, checked_at DESC
 	`
-	rows, err := r.db.QueryContext(ctx, q, pq.Array(pairIDs), pq.Array(pairModels), perMonitorLimit)
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query recent history batch: %w", err)
 	}
@@ -567,20 +592,28 @@ func (r *channelMonitorRepository) ComputeAvailabilityForMonitors(ctx context.Co
 	if windowDays <= 0 {
 		windowDays = 7
 	}
-	const q = `
+	args := make([]any, 0, len(ids)+1)
+	placeholders := make([]string, 0, len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+		placeholders = append(placeholders, "$"+strconv.Itoa(len(args)))
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -windowDays)
+	args = append(args, cutoff)
+	q := `
 		SELECT monitor_id,
 		       model,
 		       COUNT(*)                                                             AS total,
 		       COUNT(*) FILTER (WHERE status IN ('operational','degraded'))         AS ok,
 		       CASE WHEN COUNT(latency_ms) > 0
-		            THEN SUM(latency_ms) FILTER (WHERE latency_ms IS NOT NULL)::float8 / COUNT(latency_ms)
+		            THEN CAST(SUM(latency_ms) FILTER (WHERE latency_ms IS NOT NULL) AS REAL) / COUNT(latency_ms)
 		            ELSE NULL END                                                   AS avg_latency_ms
 		FROM channel_monitor_histories
-		WHERE monitor_id = ANY($1)
-		  AND checked_at >= NOW() - ($2::int || ' days')::interval
+		WHERE monitor_id IN (` + strings.Join(placeholders, ",") + `)
+		  AND checked_at >= $` + strconv.Itoa(len(args)) + `
 		GROUP BY monitor_id, model
 	`
-	rows, err := r.db.QueryContext(ctx, q, pq.Array(ids), windowDays)
+	rows, err := r.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query availability batch: %w", err)
 	}
@@ -610,8 +643,11 @@ func (r *channelMonitorRepository) ComputeAvailabilityForMonitors(ctx context.Co
 // 按 (monitor_id, model, bucket_date) 聚合写入 channel_monitor_daily_rollups。
 //   - 用 ON CONFLICT (monitor_id, model, bucket_date) DO UPDATE 实现幂等回填，
 //     重复执行只会用最新统计覆盖；
-//   - $1::date 让 PG 自动把入参 truncate 到 UTC 日期，调用方不需要预处理 targetDate。
+//   - Go 侧把 targetDate truncate 到 UTC 日界（替代原 PG 的 $1::date）。
 func (r *channelMonitorRepository) UpsertDailyRollupsFor(ctx context.Context, targetDate time.Time) (int64, error) {
+	utc := targetDate.UTC()
+	dayStart := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.AddDate(0, 0, 1)
 	const q = `
 		INSERT INTO channel_monitor_daily_rollups (
 		    monitor_id, model, bucket_date,
@@ -624,7 +660,7 @@ func (r *channelMonitorRepository) UpsertDailyRollupsFor(ctx context.Context, ta
 		SELECT
 		    monitor_id,
 		    model,
-		    $1::date AS bucket_date,
+		    $1 AS bucket_date,
 		    COUNT(*)                                                         AS total_checks,
 		    COUNT(*) FILTER (WHERE status IN ('operational','degraded'))     AS ok_count,
 		    COUNT(*) FILTER (WHERE status = 'operational')                   AS operational_count,
@@ -635,10 +671,10 @@ func (r *channelMonitorRepository) UpsertDailyRollupsFor(ctx context.Context, ta
 		    COUNT(latency_ms)                                                AS count_latency,
 		    COALESCE(SUM(ping_latency_ms) FILTER (WHERE ping_latency_ms IS NOT NULL), 0)   AS sum_ping_latency_ms,
 		    COUNT(ping_latency_ms)                                           AS count_ping_latency,
-		    NOW()
+		    CURRENT_TIMESTAMP
 		FROM channel_monitor_histories
-		WHERE checked_at >= $1::date
-		  AND checked_at <  ($1::date + INTERVAL '1 day')
+		WHERE checked_at >= $2
+		  AND checked_at <  $3
 		GROUP BY monitor_id, model
 		ON CONFLICT (monitor_id, model, bucket_date) DO UPDATE SET
 		    total_checks        = EXCLUDED.total_checks,
@@ -651,11 +687,11 @@ func (r *channelMonitorRepository) UpsertDailyRollupsFor(ctx context.Context, ta
 		    count_latency       = EXCLUDED.count_latency,
 		    sum_ping_latency_ms = EXCLUDED.sum_ping_latency_ms,
 		    count_ping_latency  = EXCLUDED.count_ping_latency,
-		    computed_at         = NOW()
+		    computed_at         = CURRENT_TIMESTAMP
 	`
-	res, err := r.db.ExecContext(ctx, q, targetDate)
+	res, err := r.db.ExecContext(ctx, q, dayStart, dayStart, dayEnd)
 	if err != nil {
-		return 0, fmt.Errorf("upsert daily rollups for %s: %w", targetDate.Format("2006-01-02"), err)
+		return 0, fmt.Errorf("upsert daily rollups for %s: %w", dayStart.Format("2006-01-02"), err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -666,7 +702,10 @@ func (r *channelMonitorRepository) UpsertDailyRollupsFor(ctx context.Context, ta
 
 // DeleteRollupsBefore 物理删 bucket_date < beforeDate 的聚合行，同样分批。
 func (r *channelMonitorRepository) DeleteRollupsBefore(ctx context.Context, beforeDate time.Time) (int64, error) {
-	return deleteChannelMonitorBatched(ctx, r.db, channelMonitorPruneRollupSQL, beforeDate)
+	// 与原 PG $1::date 一致：截断到 UTC 日界再比较。
+	utc := beforeDate.UTC()
+	dayStart := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+	return deleteChannelMonitorBatched(ctx, r.db, channelMonitorPruneRollupSQL, dayStart)
 }
 
 // channelMonitorPruneBatchSize 单批删除上限。与 ops_cleanup_service 保持一致的 5000，
@@ -685,12 +724,12 @@ DELETE FROM channel_monitor_histories
 WHERE id IN (SELECT id FROM batch)
 `
 
-// channelMonitorPruneRollupSQL 分批物理删 rollup 表过期行。bucket_date 需要 ::date 转型
-// 保证与 DATE 列一致比较。
+// channelMonitorPruneRollupSQL 分批物理删 rollup 表过期行。bucket_date 存的是
+// 驱动写入的 UTC 零点时间文本，直接用 time.Time 参数比较（格式一致）。
 const channelMonitorPruneRollupSQL = `
 WITH batch AS (
     SELECT id FROM channel_monitor_daily_rollups
-    WHERE bucket_date < $1::date
+    WHERE bucket_date < $1
     ORDER BY id
     LIMIT $2
 )
@@ -699,7 +738,7 @@ WHERE id IN (SELECT id FROM batch)
 `
 
 // deleteChannelMonitorBatched 循环执行分批 DELETE，直到影响行为 0。返回累计删除行数。
-// cutoff 由调用方按列类型传入（明细用 time.Time 对 TIMESTAMPTZ，rollup 用 time.Time SQL 侧 ::date 转型）。
+// cutoff 统一为 time.Time（明细对 checked_at，rollup 对 bucket_date，格式一致）。
 func deleteChannelMonitorBatched(ctx context.Context, db *sql.DB, query string, cutoff time.Time) (int64, error) {
 	var total int64
 	for {
@@ -738,16 +777,18 @@ func (r *channelMonitorRepository) LoadAggregationWatermark(ctx context.Context)
 }
 
 // UpdateAggregationWatermark 更新 watermark（UPSERT 到 id=1）。
-// $1::date 让 PG 把入参 truncate 到 UTC 日期，与 last_aggregated_date 列的 DATE 类型一致。
+// Go 侧把入参 truncate 到 UTC 日界（替代原 PG 的 $1::date）。
 func (r *channelMonitorRepository) UpdateAggregationWatermark(ctx context.Context, date time.Time) error {
+	utc := date.UTC()
+	dayStart := time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
 	const q = `
 		INSERT INTO channel_monitor_aggregation_watermark (id, last_aggregated_date, updated_at)
-		VALUES (1, $1::date, NOW())
+		VALUES (1, $1, CURRENT_TIMESTAMP)
 		ON CONFLICT (id) DO UPDATE SET
 		    last_aggregated_date = EXCLUDED.last_aggregated_date,
-		    updated_at           = NOW()
+		    updated_at           = CURRENT_TIMESTAMP
 	`
-	if _, err := r.db.ExecContext(ctx, q, date); err != nil {
+	if _, err := r.db.ExecContext(ctx, q, dayStart); err != nil {
 		return fmt.Errorf("update aggregation watermark: %w", err)
 	}
 	return nil

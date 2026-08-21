@@ -3,33 +3,39 @@
 package xai
 
 import (
-	"context"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSessionStoreRedisFallbackIsLimitedToFailedWrites(t *testing.T) {
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
-	t.Cleanup(func() { _ = client.Close() })
-	store := NewRedisSessionStore(client)
+// 单进程部署：SessionStore 只保留进程内实现（原 Redis fallback 路径），
+// 这里钉死其核心语义：写入/读取、TTL 过期、一次性消费。
+func TestSessionStoreInProcessSemantics(t *testing.T) {
+	store := NewRedisSessionStore()
 	defer store.Stop()
-	session := func(state string) *OAuthSession { return &OAuthSession{State: state, CreatedAt: time.Now()} }
+	session := func(state string, createdAt time.Time) *OAuthSession {
+		return &OAuthSession{State: state, CreatedAt: createdAt}
+	}
 
-	store.Set("remote", session("remote"))
-	require.NoError(t, store.remote.Delete(context.Background(), "remote"))
-	_, ok := store.Get("remote")
-	require.False(t, ok, "a remote miss must not revive the stale local copy")
-
-	mr.Close()
-	store.Set("local-only", session("local"))
-	got, ok := store.Get("local-only")
+	store.Set("s1", session("state-1", time.Now()))
+	got, ok := store.Get("s1")
 	require.True(t, ok)
-	require.Equal(t, "local", got.State)
-	require.True(t, store.TryConsumeSession("local-only"))
-	require.False(t, store.TryConsumeSession("local-only"))
+	require.Equal(t, "state-1", got.State)
+
+	// 过期会话不可读
+	store.Set("expired", session("state-old", time.Now().Add(-2*SessionTTL)))
+	_, ok = store.Get("expired")
+	require.False(t, ok, "expired session must not be returned")
+
+	// 一次性消费
+	require.True(t, store.TryConsumeSession("s1"))
+	require.False(t, store.TryConsumeSession("s1"))
+	require.False(t, store.TryConsumeSession("missing"))
+
+	// 删除后不可读
+	store.Set("s2", session("state-2", time.Now()))
+	store.Delete("s2")
+	_, ok = store.Get("s2")
+	require.False(t, ok)
 }

@@ -4,12 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 // --- 模型定价 ---
@@ -61,11 +60,11 @@ func (r *channelRepository) UpdateModelPricing(ctx context.Context, pricing *ser
 	}
 	result, err := r.db.ExecContext(ctx,
 		`UPDATE channel_model_pricing
-		 SET models = $1, billing_mode = $2, input_price = $3, output_price = $4, cache_write_price = $5, cache_read_price = $6, fast_multiplier = $7, flex_multiplier = $8, image_input_price = $9, image_output_price = $10, per_request_price = $11, time_pricing = $12, platform = $13, updated_at = NOW()
+		 SET models = $1, billing_mode = $2, input_price = $3, output_price = $4, cache_write_price = $5, cache_read_price = $6, fast_multiplier = $7, flex_multiplier = $8, image_input_price = $9, image_output_price = $10, per_request_price = $11, time_pricing = $12, platform = $13, updated_at = $15
 		 WHERE id = $14`,
 		modelsJSON, billingMode, pricing.InputPrice, pricing.OutputPrice, pricing.CacheWritePrice, pricing.CacheReadPrice,
 		pricing.FastMultiplier, pricing.FlexMultiplier, pricing.ImageInputPrice, pricing.ImageOutputPrice, pricing.PerRequestPrice,
-		timePricingJSON, pricing.Platform, pricing.ID,
+		timePricingJSON, pricing.Platform, pricing.ID, time.Now(),
 	)
 	if err != nil {
 		return fmt.Errorf("update model pricing: %w", err)
@@ -95,10 +94,14 @@ func (r *channelRepository) ReplaceModelPricing(ctx context.Context, channelID i
 
 // batchLoadModelPricing 批量加载多个渠道的模型定价（含区间）
 func (r *channelRepository) batchLoadModelPricing(ctx context.Context, channelIDs []int64) (map[int64][]service.ChannelModelPricing, error) {
+	if len(channelIDs) == 0 {
+		return make(map[int64][]service.ChannelModelPricing), nil
+	}
+	inCondition, args := int64InCondition("channel_id", channelIDs, nil)
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_read_price, fast_multiplier, flex_multiplier, image_input_price, image_output_price, per_request_price, time_pricing, created_at, updated_at
-		 FROM channel_model_pricing WHERE channel_id = ANY($1) ORDER BY channel_id, id`,
-		pq.Array(channelIDs),
+		 FROM channel_model_pricing WHERE `+inCondition+` ORDER BY channel_id, id`,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("batch load model pricing: %w", err)
@@ -134,14 +137,18 @@ func (r *channelRepository) batchLoadModelPricing(ctx context.Context, channelID
 
 // batchLoadIntervals 批量加载多个定价条目的区间
 func (r *channelRepository) batchLoadIntervals(ctx context.Context, pricingIDs []int64) (map[int64][]service.PricingInterval, error) {
+	if len(pricingIDs) == 0 {
+		return make(map[int64][]service.PricingInterval), nil
+	}
+	inCondition, args := int64InCondition("pricing_id", pricingIDs, nil)
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, pricing_id, min_tokens, max_tokens, tier_label,
 		        input_price, output_price, cache_write_price, cache_read_price,
 		        input_multiplier, output_multiplier, cache_write_multiplier, cache_read_multiplier,
 		        per_request_price, sort_order, created_at, updated_at
 		 FROM channel_pricing_intervals
-		 WHERE pricing_id = ANY($1) ORDER BY pricing_id, sort_order, id`,
-		pq.Array(pricingIDs),
+		 WHERE `+inCondition+` ORDER BY pricing_id, sort_order, id`,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("batch load intervals: %w", err)
@@ -218,12 +225,19 @@ func setGroupIDsTx(ctx context.Context, exec dbExec, channelID int64, groupIDs [
 	if len(groupIDs) == 0 {
 		return nil
 	}
-	_, err := exec.ExecContext(ctx,
-		`INSERT INTO channel_groups (channel_id, group_id)
-		 SELECT $1, unnest($2::bigint[])`,
-		channelID, pq.Array(groupIDs),
-	)
-	if err != nil {
+	// PG 原版为 SELECT $1, unnest($2::bigint[])；SQLite 改写为多行 VALUES。
+	var sb strings.Builder
+	_, _ = sb.WriteString(`INSERT INTO channel_groups (channel_id, group_id) VALUES `)
+	args := make([]any, 0, len(groupIDs)+1)
+	args = append(args, channelID)
+	for i, groupID := range groupIDs {
+		if i > 0 {
+			_, _ = sb.WriteString(",")
+		}
+		_, _ = fmt.Fprintf(&sb, "($1,$%d)", len(args)+1)
+		args = append(args, groupID)
+	}
+	if _, err := exec.ExecContext(ctx, sb.String(), args...); err != nil {
 		return fmt.Errorf("insert group associations: %w", err)
 	}
 	return nil
@@ -246,13 +260,16 @@ func createModelPricingExec(ctx context.Context, exec dbExec, pricing *service.C
 	if platform == "" {
 		platform = "anthropic"
 	}
+	// 显式写入时间戳：SQLite 的 DEFAULT CURRENT_TIMESTAMP 为 UTC 空格分隔格式，
+	// 无法被驱动解析为 time.Time，且与项目内 RFC3339 存储约定不一致。
+	now := time.Now()
 	err = exec.QueryRowContext(ctx,
-		`INSERT INTO channel_model_pricing (channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_read_price, fast_multiplier, flex_multiplier, image_input_price, image_output_price, per_request_price, time_pricing)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id, created_at, updated_at`,
+		`INSERT INTO channel_model_pricing (channel_id, platform, models, billing_mode, input_price, output_price, cache_write_price, cache_read_price, fast_multiplier, flex_multiplier, image_input_price, image_output_price, per_request_price, time_pricing, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15) RETURNING id, created_at, updated_at`,
 		pricing.ChannelID, platform, modelsJSON, billingMode,
 		pricing.InputPrice, pricing.OutputPrice, pricing.CacheWritePrice, pricing.CacheReadPrice,
 		pricing.FastMultiplier, pricing.FlexMultiplier, pricing.ImageInputPrice, pricing.ImageOutputPrice,
-		pricing.PerRequestPrice, timePricingJSON,
+		pricing.PerRequestPrice, timePricingJSON, now,
 	).Scan(&pricing.ID, &pricing.CreatedAt, &pricing.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("insert model pricing: %w", err)
@@ -291,14 +308,15 @@ func unmarshalChannelTimePricing(data []byte) (*service.ChannelTimePricing, erro
 }
 
 func createIntervalExec(ctx context.Context, exec dbExec, iv *service.PricingInterval) error {
+	now := time.Now()
 	return exec.QueryRowContext(ctx,
 		`INSERT INTO channel_pricing_intervals
-		 (pricing_id, min_tokens, max_tokens, tier_label, input_price, output_price, cache_write_price, cache_read_price, input_multiplier, output_multiplier, cache_write_multiplier, cache_read_multiplier, per_request_price, sort_order)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id, created_at, updated_at`,
+		 (pricing_id, min_tokens, max_tokens, tier_label, input_price, output_price, cache_write_price, cache_read_price, input_multiplier, output_multiplier, cache_write_multiplier, cache_read_multiplier, per_request_price, sort_order, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15) RETURNING id, created_at, updated_at`,
 		iv.PricingID, iv.MinTokens, iv.MaxTokens, iv.TierLabel,
 		iv.InputPrice, iv.OutputPrice, iv.CacheWritePrice, iv.CacheReadPrice,
 		iv.InputMultiplier, iv.OutputMultiplier, iv.CacheWriteMultiplier, iv.CacheReadMultiplier,
-		iv.PerRequestPrice, iv.SortOrder,
+		iv.PerRequestPrice, iv.SortOrder, now,
 	).Scan(&iv.ID, &iv.CreatedAt, &iv.UpdatedAt)
 }
 
@@ -315,13 +333,9 @@ func replaceModelPricingTx(ctx context.Context, exec dbExec, channelID int64, pr
 	return nil
 }
 
-// isUniqueViolation 检查 pq 唯一约束违反错误
+// isUniqueViolation 检查唯一约束违反错误
 func isUniqueViolation(err error) bool {
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && pqErr != nil {
-		return pqErr.Code == "23505"
-	}
-	return false
+	return isUniqueConstraintViolation(err)
 }
 
 // escapeLike 转义 LIKE/ILIKE 模式中的特殊字符

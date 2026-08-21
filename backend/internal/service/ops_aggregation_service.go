@@ -11,8 +11,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -42,23 +40,18 @@ const (
 
 	opsAggHourlyLeaderLockKey = "ops:aggregation:hourly:leader"
 	opsAggDailyLeaderLockKey  = "ops:aggregation:daily:leader"
-
-	opsAggHourlyLeaderLockTTL = 15 * time.Minute
-	opsAggDailyLeaderLockTTL  = 10 * time.Minute
 )
 
 // OpsAggregationService periodically backfills ops_metrics_hourly / ops_metrics_daily
 // for stable long-window dashboard queries.
 //
-// It is safe to run in multi-replica deployments when Redis is available (leader lock).
+// 单进程部署：原 Redis leader lock 退化为进程内互斥锁（ops_advisory_lock.go）。
 type OpsAggregationService struct {
 	opsRepo     OpsRepository
 	settingRepo SettingRepository
 	cfg         *config.Config
 
-	db          *sql.DB
-	redisClient *redis.Client
-	instanceID  string
+	db *sql.DB
 
 	stopCh    chan struct{}
 	startOnce sync.Once
@@ -75,7 +68,6 @@ func NewOpsAggregationService(
 	opsRepo OpsRepository,
 	settingRepo SettingRepository,
 	db *sql.DB,
-	redisClient *redis.Client,
 	cfg *config.Config,
 ) *OpsAggregationService {
 	return &OpsAggregationService{
@@ -83,8 +75,6 @@ func NewOpsAggregationService(
 		settingRepo: settingRepo,
 		cfg:         cfg,
 		db:          db,
-		redisClient: redisClient,
-		instanceID:  uuid.NewString(),
 	}
 }
 
@@ -166,7 +156,7 @@ func (s *OpsAggregationService) aggregateHourly() {
 		return
 	}
 
-	release, ok := s.tryAcquireLeaderLock(ctx, opsAggHourlyLeaderLockKey, opsAggHourlyLeaderLockTTL, "[OpsAggregation][hourly]")
+	release, ok := s.tryAcquireLeaderLock(ctx, opsAggHourlyLeaderLockKey, "[OpsAggregation][hourly]")
 	if !ok {
 		return
 	}
@@ -266,7 +256,7 @@ func (s *OpsAggregationService) aggregateDaily() {
 		return
 	}
 
-	release, ok := s.tryAcquireLeaderLock(ctx, opsAggDailyLeaderLockKey, opsAggDailyLeaderLockTTL, "[OpsAggregation][daily]")
+	release, ok := s.tryAcquireLeaderLock(ctx, opsAggDailyLeaderLockKey, "[OpsAggregation][daily]")
 	if !ok {
 		return
 	}
@@ -373,40 +363,12 @@ func (s *OpsAggregationService) isMonitoringEnabled(ctx context.Context) bool {
 	}
 }
 
-var opsAggReleaseScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
-func (s *OpsAggregationService) tryAcquireLeaderLock(ctx context.Context, key string, ttl time.Duration, logPrefix string) (func(), bool) {
+// tryAcquireLeaderLock 单进程部署下退化为进程内互斥锁（ops_advisory_lock.go），
+// 替代原 Redis SETNX + Lua 释放脚本的多实例 leader 选举。
+func (s *OpsAggregationService) tryAcquireLeaderLock(ctx context.Context, key string, logPrefix string) (func(), bool) {
 	if s == nil {
 		return nil, false
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	// Prefer Redis leader lock when available (multi-instance), but avoid stampeding
-	// the DB when Redis is flaky by falling back to a DB advisory lock.
-	if s.redisClient != nil {
-		ok, err := s.redisClient.SetNX(ctx, key, s.instanceID, ttl).Result()
-		if err == nil {
-			if !ok {
-				s.maybeLogSkip(logPrefix)
-				return nil, false
-			}
-			release := func() {
-				ctx2, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = opsAggReleaseScript.Run(ctx2, s.redisClient, []string{key}, s.instanceID).Result()
-			}
-			return release, true
-		}
-		// Redis error: fall through to DB advisory lock.
-	}
-
 	release, ok := tryAcquireDBAdvisoryLock(ctx, s.db, hashAdvisoryLockID(key))
 	if !ok {
 		s.maybeLogSkip(logPrefix)

@@ -116,7 +116,7 @@ INSERT INTO ops_alert_rules (
   created_at,
   updated_at
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),NOW()
+  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
 )
 RETURNING
   id,
@@ -220,7 +220,7 @@ SET
   cooldown_minutes = $11,
   notify_email = $12,
   filters = $13,
-  updated_at = NOW()
+  updated_at = CURRENT_TIMESTAMP
 WHERE id = $1
 RETURNING
   id,
@@ -556,7 +556,7 @@ INSERT INTO ops_alert_events (
   email_sent,
   created_at
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW()
+  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_TIMESTAMP
 )
 RETURNING
   id,
@@ -657,7 +657,7 @@ INSERT INTO ops_alert_silences (
   created_by,
   created_at
 ) VALUES (
-  $1,$2,$3,$4,$5,$6,$7,NOW()
+  $1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP
 )
 RETURNING id, rule_id, platform, group_id, region, until, COALESCE(reason,''), created_by, created_at`
 
@@ -727,8 +727,8 @@ SELECT 1
 FROM ops_alert_silences
 WHERE rule_id = $1
   AND platform = $2
-  AND (group_id IS NOT DISTINCT FROM $3)
-  AND (region IS NOT DISTINCT FROM $4)
+  AND (group_id IS $3)
+  AND (region IS $4)
   AND until > $5
 LIMIT 1`
 

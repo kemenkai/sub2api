@@ -28,6 +28,20 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	_, err = db.Exec("PRAGMA foreign_keys = ON")
 	require.NoError(t, err)
 
+	// 触发器移植后 Delete/Update 会写 auth_cache_invalidation_outbox（非 ent 表），补建。
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS auth_cache_invalidation_outbox (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		cache_key      TEXT NOT NULL,
+		created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		available_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		delivery_stage INTEGER NOT NULL DEFAULT 0,
+		attempts       INTEGER NOT NULL DEFAULT 0,
+		last_error     TEXT,
+		claimed_at     DATETIME,
+		claimed_by     TEXT
+	)`)
+	require.NoError(t, err)
+
 	drv := entsql.OpenDB(dialect.SQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
@@ -126,18 +140,17 @@ func TestAPIKeyRepositoryListByUserIDAttachesLastUsedIP(t *testing.T) {
 	require.Nil(t, byID[noLogs.ID].LastUsedIP)
 }
 
-func TestLatestUsageLogIPsQueryPostgresUsesPerKeyLateralLookup(t *testing.T) {
-	query, args := latestUsageLogIPsQuery([]int64{11, 22}, dialect.Postgres)
+func TestLatestUsageLogIPsQuerySQLiteUsesWindowFunction(t *testing.T) {
+	// SQLite-only：每个 key 取最新一条带 IP 的用量日志改用 ROW_NUMBER 窗口实现。
+	query, args := latestUsageLogIPsQuery([]int64{11, 22}, dialect.SQLite)
 	normalizedQuery := strings.Join(strings.Fields(query), " ")
 
-	require.Contains(t, normalizedQuery, "FROM unnest($1::bigint[]) AS requested(api_key_id)")
-	require.Contains(t, normalizedQuery, "CROSS JOIN LATERAL")
-	require.Contains(t, normalizedQuery, "WHERE ul.api_key_id = requested.api_key_id")
-	require.Contains(t, normalizedQuery, "AND ul.ip_address IS NOT NULL")
-	require.Contains(t, normalizedQuery, "AND ul.ip_address <> ''")
-	require.Contains(t, normalizedQuery, "ORDER BY ul.created_at DESC, ul.id DESC LIMIT 1")
-	require.NotContains(t, normalizedQuery, "ROW_NUMBER")
-	require.Len(t, args, 1)
+	require.Contains(t, normalizedQuery, "ROW_NUMBER() OVER (PARTITION BY api_key_id ORDER BY created_at DESC, id DESC)")
+	require.Contains(t, normalizedQuery, "WHERE api_key_id IN (?, ?)")
+	require.Contains(t, normalizedQuery, "AND ip_address IS NOT NULL")
+	require.Contains(t, normalizedQuery, "AND ip_address <> ''")
+	require.Contains(t, normalizedQuery, "WHERE rn = 1")
+	require.Len(t, args, 2)
 }
 
 func TestAPIKeyRepository_CreateWithLastUsedAt(t *testing.T) {

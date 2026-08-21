@@ -14,14 +14,13 @@ import (
 
 func TestSchedulerSnapshotOutboxReplay(t *testing.T) {
 	ctx := context.Background()
-	rdb := testRedis(t)
 	client := testEntClient(t)
 
 	_, _ = integrationDB.ExecContext(ctx, "TRUNCATE scheduler_outbox")
 
 	accountRepo := newAccountRepositoryWithSQL(client, integrationDB, nil)
 	outboxRepo := NewSchedulerOutboxRepository(integrationDB)
-	cache := NewSchedulerCache(rdb)
+	cache := NewSchedulerCache(NewMemoryStore())
 
 	cfg := &config.Config{
 		RunMode: config.RunModeStandard,

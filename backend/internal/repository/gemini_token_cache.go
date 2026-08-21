@@ -2,12 +2,11 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -15,35 +14,45 @@ const (
 	oauthRefreshLockKeyPrefix = "oauth:refresh_lock:"
 )
 
+// errGeminiTokenCacheMiss 缓存未命中（对应原 redis.Nil 语义，调用方按 err != nil 处理）。
+var errGeminiTokenCacheMiss = errors.New("gemini token cache miss")
+
 type geminiTokenCache struct {
-	rdb *redis.Client
+	store *memoryStore
 }
 
-func NewGeminiTokenCache(rdb *redis.Client) service.GeminiTokenCache {
-	return &geminiTokenCache{rdb: rdb}
+func NewGeminiTokenCache(store *memoryStore) service.GeminiTokenCache {
+	return &geminiTokenCache{store: store}
 }
 
 func (c *geminiTokenCache) GetAccessToken(ctx context.Context, cacheKey string) (string, error) {
 	key := fmt.Sprintf("%s%s", oauthTokenKeyPrefix, cacheKey)
-	return c.rdb.Get(ctx, key).Result()
+	val, found := c.store.Get(key)
+	if !found {
+		return "", errGeminiTokenCacheMiss
+	}
+	return val, nil
 }
 
 func (c *geminiTokenCache) SetAccessToken(ctx context.Context, cacheKey string, token string, ttl time.Duration) error {
 	key := fmt.Sprintf("%s%s", oauthTokenKeyPrefix, cacheKey)
-	return c.rdb.Set(ctx, key, token, ttl).Err()
+	c.store.Set(key, token, ttl)
+	return nil
 }
 
 func (c *geminiTokenCache) DeleteAccessToken(ctx context.Context, cacheKey string) error {
 	key := fmt.Sprintf("%s%s", oauthTokenKeyPrefix, cacheKey)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 func (c *geminiTokenCache) AcquireRefreshLock(ctx context.Context, cacheKey string, ttl time.Duration) (bool, error) {
 	key := fmt.Sprintf("%s%s", oauthRefreshLockKeyPrefix, cacheKey)
-	return c.rdb.SetNX(ctx, key, 1, ttl).Result()
+	return c.store.SetNX(key, "1", ttl), nil
 }
 
 func (c *geminiTokenCache) ReleaseRefreshLock(ctx context.Context, cacheKey string) error {
 	key := fmt.Sprintf("%s%s", oauthRefreshLockKeyPrefix, cacheKey)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }

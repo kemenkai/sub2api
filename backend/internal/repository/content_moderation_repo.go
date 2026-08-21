@@ -57,7 +57,7 @@ INSERT INTO content_moderation_logs (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7,
     $8, $9, $10, $11, $12, $13, $14, $15,
-    $16::jsonb, $17::jsonb, $18, $19, $20,
+    $16, $17, $18, $19, $20,
     $21, $22, $23, $24, $25
 ) RETURNING id, created_at`,
 		log.RequestID, userID, log.UserEmail, apiKeyID, log.APIKeyName, groupID, log.GroupName,
@@ -183,6 +183,8 @@ func (r *contentModerationRepository) CountFlaggedByUserSince(ctx context.Contex
 		return 0, nil
 	}
 	// SQL 中的 'cyber_policy' 字面量须与 service.ContentModerationActionCyberPolicy 保持一致。
+	// created_at 由 DEFAULT CURRENT_TIMESTAMP 写入（'YYYY-MM-DD HH:MM:SS' 文本），
+	// 比较参数用同格式文本；'-infinity' 用 '' 兜底（任何非空 created_at 都大于空串）。
 	var count int
 	err := r.db.QueryRowContext(ctx, `
 WITH last_auto_ban AS (
@@ -195,10 +197,10 @@ FROM content_moderation_logs
 WHERE user_id = $1
   AND flagged = TRUE
   AND action <> 'hash_block'
-  AND ($3::bool IS FALSE OR action <> 'cyber_policy')
+  AND ($3 IS FALSE OR action <> 'cyber_policy')
   AND created_at >= $2
-  AND created_at > COALESCE((SELECT at FROM last_auto_ban), '-infinity'::timestamptz)
-`, userID, since, excludeCyberPolicy).Scan(&count)
+  AND created_at > COALESCE((SELECT at FROM last_auto_ban), '')
+`, userID, sqliteUTCTimeText(since), excludeCyberPolicy).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count user content moderation flagged logs: %w", err)
 	}
@@ -221,7 +223,7 @@ func (r *contentModerationRepository) CleanupExpiredLogs(ctx context.Context, hi
 	hitExec, err := r.db.ExecContext(ctx, `
 DELETE FROM content_moderation_logs
 WHERE flagged = TRUE AND created_at < $1
-`, hitBefore)
+`, sqliteUTCTimeText(hitBefore))
 	if err != nil {
 		return nil, fmt.Errorf("delete expired hit content moderation logs: %w", err)
 	}
@@ -230,7 +232,7 @@ WHERE flagged = TRUE AND created_at < $1
 	nonHitExec, err := r.db.ExecContext(ctx, `
 DELETE FROM content_moderation_logs
 WHERE flagged = FALSE AND created_at < $1
-`, nonHitBefore)
+`, sqliteUTCTimeText(nonHitBefore))
 	if err != nil {
 		return nil, fmt.Errorf("delete expired non-hit content moderation logs: %w", err)
 	}
@@ -274,13 +276,13 @@ func buildContentModerationLogWhere(filter service.ContentModerationLogFilter) (
 		like := "%" + search + "%"
 		args = append(args, like, like, like, like, like)
 		idx := len(args) - 4
-		where = append(where, fmt.Sprintf("(l.request_id ILIKE $%d OR l.user_email ILIKE $%d OR l.api_key_name ILIKE $%d OR l.model ILIKE $%d OR l.input_excerpt ILIKE $%d)", idx, idx+1, idx+2, idx+3, idx+4))
+		where = append(where, fmt.Sprintf("(l.request_id LIKE $%d OR l.user_email LIKE $%d OR l.api_key_name LIKE $%d OR l.model LIKE $%d OR l.input_excerpt LIKE $%d)", idx, idx+1, idx+2, idx+3, idx+4))
 	}
 	if filter.From != nil && !filter.From.IsZero() {
-		add("l.created_at >= $%d", *filter.From)
+		add("l.created_at >= $%d", sqliteUTCTimeText(*filter.From))
 	}
 	if filter.To != nil && !filter.To.IsZero() {
-		add("l.created_at <= $%d", *filter.To)
+		add("l.created_at <= $%d", sqliteUTCTimeText(*filter.To))
 	}
 	return where, args
 }

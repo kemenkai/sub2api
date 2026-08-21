@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 type channelRepository struct {
@@ -45,10 +45,11 @@ func (r *channelRepository) Create(ctx context.Context, channel *service.Channel
 		if err != nil {
 			return err
 		}
+		now := time.Now()
 		err = tx.QueryRowContext(ctx,
-			`INSERT INTO channels (name, description, status, model_mapping, billing_model_source, restrict_models, features, features_config, apply_pricing_to_account_stats) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			`INSERT INTO channels (name, description, status, model_mapping, billing_model_source, restrict_models, features, features_config, apply_pricing_to_account_stats, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
 			 RETURNING id, created_at, updated_at`,
-			channel.Name, channel.Description, channel.Status, modelMappingJSON, channel.BillingModelSource, channel.RestrictModels, channel.Features, featuresConfigJSON, channel.ApplyPricingToAccountStats,
+			channel.Name, channel.Description, channel.Status, modelMappingJSON, channel.BillingModelSource, channel.RestrictModels, channel.Features, featuresConfigJSON, channel.ApplyPricingToAccountStats, now,
 		).Scan(&channel.ID, &channel.CreatedAt, &channel.UpdatedAt)
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -130,9 +131,9 @@ func (r *channelRepository) Update(ctx context.Context, channel *service.Channel
 			return err
 		}
 		result, err := tx.ExecContext(ctx,
-			`UPDATE channels SET name = $1, description = $2, status = $3, model_mapping = $4, billing_model_source = $5, restrict_models = $6, features = $7, features_config = $8, apply_pricing_to_account_stats = $9, updated_at = NOW()
+			`UPDATE channels SET name = $1, description = $2, status = $3, model_mapping = $4, billing_model_source = $5, restrict_models = $6, features = $7, features_config = $8, apply_pricing_to_account_stats = $9, updated_at = $11
 			 WHERE id = $10`,
-			channel.Name, channel.Description, channel.Status, modelMappingJSON, channel.BillingModelSource, channel.RestrictModels, channel.Features, featuresConfigJSON, channel.ApplyPricingToAccountStats, channel.ID,
+			channel.Name, channel.Description, channel.Status, modelMappingJSON, channel.BillingModelSource, channel.RestrictModels, channel.Features, featuresConfigJSON, channel.ApplyPricingToAccountStats, channel.ID, time.Now(),
 		)
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -193,7 +194,9 @@ func (r *channelRepository) List(ctx context.Context, params pagination.Paginati
 		argIdx++
 	}
 	if search != "" {
-		where = append(where, fmt.Sprintf("(c.name ILIKE $%d OR c.description ILIKE $%d)", argIdx, argIdx))
+		// SQLite LIKE 默认对 ASCII 大小写不敏感（等价 PG ILIKE），但无默认转义符，
+		// 需显式 ESCAPE '\' 与 escapeLike 的反斜杠转义配套。
+		where = append(where, fmt.Sprintf("(c.name LIKE $%d ESCAPE '\\' OR c.description LIKE $%d ESCAPE '\\')", argIdx, argIdx))
 		args = append(args, "%"+escapeLike(search)+"%")
 		argIdx++
 	}
@@ -367,10 +370,14 @@ func (r *channelRepository) ListAll(ctx context.Context) ([]service.Channel, err
 
 // batchLoadGroupIDs 批量加载多个渠道的分组 ID
 func (r *channelRepository) batchLoadGroupIDs(ctx context.Context, channelIDs []int64) (map[int64][]int64, error) {
+	if len(channelIDs) == 0 {
+		return make(map[int64][]int64), nil
+	}
+	inCondition, args := int64InCondition("channel_id", channelIDs, nil)
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT channel_id, group_id FROM channel_groups
-		 WHERE channel_id = ANY($1) ORDER BY channel_id, group_id`,
-		pq.Array(channelIDs),
+		 WHERE `+inCondition+` ORDER BY channel_id, group_id`,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("batch load group ids: %w", err)
@@ -451,9 +458,11 @@ func (r *channelRepository) GetGroupsInOtherChannels(ctx context.Context, channe
 	if len(groupIDs) == 0 {
 		return nil, nil
 	}
+	inCondition, args := int64InCondition("group_id", groupIDs, []any{channelID})
+	// inCondition 的占位符从 $2 起；$1 为 channelID。
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT group_id FROM channel_groups WHERE group_id = ANY($1) AND channel_id != $2`,
-		pq.Array(groupIDs), channelID,
+		`SELECT group_id FROM channel_groups WHERE `+inCondition+` AND channel_id != $1`,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get groups in other channels: %w", err)
@@ -526,9 +535,10 @@ func (r *channelRepository) GetGroupPlatforms(ctx context.Context, groupIDs []in
 	if len(groupIDs) == 0 {
 		return make(map[int64]string), nil
 	}
+	inCondition, args := int64InCondition("id", groupIDs, nil)
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, platform FROM groups WHERE id = ANY($1)`,
-		pq.Array(groupIDs),
+		`SELECT id, platform FROM groups WHERE `+inCondition,
+		args...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get group platforms: %w", err)

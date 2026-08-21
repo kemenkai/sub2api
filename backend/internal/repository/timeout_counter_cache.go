@@ -3,35 +3,31 @@ package repository
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const timeoutCounterPrefix = "timeout_count:account:"
 
-// timeoutCounterIncrScript 使用 Lua 脚本原子性地增加计数并返回当前值
-// 如果 key 不存在，则创建并设置过期时间
-var timeoutCounterIncrScript = redis.NewScript(`
-	local key = KEYS[1]
-	local ttl = tonumber(ARGV[1])
-
-	local count = redis.call('INCR', key)
-	if count == 1 then
-		redis.call('EXPIRE', key, ttl)
-	end
-
-	return count
-`)
-
+// timeoutCounterCache 超时计数器缓存（进程内实现）。
+//
+// 单进程语义说明：原 Lua 脚本（INCR，首次创建时 EXPIRE）与
+// memoryStore.IncrWithTTL 语义完全一致（固定窗口计数）。
 type timeoutCounterCache struct {
-	rdb *redis.Client
+	store *memoryStore
+
+	// expireAt 记录每个计数器 key 的过期时间，用于 GetTimeoutCountTTL。
+	// memoryStore 不提供 TTL 查询，进程内自行跟踪（进程重启后丢失，可接受：
+	// 计数窗口本身很短，且该接口当前无调用方）。
+	mu       sync.Mutex
+	expireAt map[string]time.Time
 }
 
 // NewTimeoutCounterCache 创建超时计数器缓存实例
-func NewTimeoutCounterCache(rdb *redis.Client) service.TimeoutCounterCache {
-	return &timeoutCounterCache{rdb: rdb}
+func NewTimeoutCounterCache(store *memoryStore) service.TimeoutCounterCache {
+	return &timeoutCounterCache{store: store, expireAt: make(map[string]time.Time)}
 }
 
 // IncrementTimeoutCount 增加账户的超时计数，返回当前计数值
@@ -43,38 +39,47 @@ func (c *timeoutCounterCache) IncrementTimeoutCount(ctx context.Context, account
 	if ttlSeconds < 60 {
 		ttlSeconds = 60 // 最小1分钟
 	}
+	ttl := time.Duration(ttlSeconds) * time.Second
 
-	result, err := timeoutCounterIncrScript.Run(ctx, c.rdb, []string{key}, ttlSeconds).Int64()
-	if err != nil {
-		return 0, fmt.Errorf("increment timeout count: %w", err)
+	count := c.store.IncrWithTTL(key, ttl)
+	if count == 1 {
+		// 新建计数器：记录过期时间
+		c.mu.Lock()
+		c.expireAt[key] = time.Now().Add(ttl)
+		c.mu.Unlock()
 	}
 
-	return result, nil
+	return count, nil
 }
 
 // GetTimeoutCount 获取账户当前的超时计数
 func (c *timeoutCounterCache) GetTimeoutCount(ctx context.Context, accountID int64) (int64, error) {
 	key := fmt.Sprintf("%s%d", timeoutCounterPrefix, accountID)
-
-	val, err := c.rdb.Get(ctx, key).Int64()
-	if err == redis.Nil {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("get timeout count: %w", err)
-	}
-
-	return val, nil
+	return c.store.GetInt(key), nil
 }
 
 // ResetTimeoutCount 重置账户的超时计数
 func (c *timeoutCounterCache) ResetTimeoutCount(ctx context.Context, accountID int64) error {
 	key := fmt.Sprintf("%s%d", timeoutCounterPrefix, accountID)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	c.mu.Lock()
+	delete(c.expireAt, key)
+	c.mu.Unlock()
+	return nil
 }
 
 // GetTimeoutCountTTL 获取计数器剩余过期时间
 func (c *timeoutCounterCache) GetTimeoutCountTTL(ctx context.Context, accountID int64) (time.Duration, error) {
 	key := fmt.Sprintf("%s%d", timeoutCounterPrefix, accountID)
-	return c.rdb.TTL(ctx, key).Result()
+	c.mu.Lock()
+	expireAt, ok := c.expireAt[key]
+	c.mu.Unlock()
+	if !ok {
+		return 0, nil
+	}
+	remaining := time.Until(expireAt)
+	if remaining < 0 {
+		return 0, nil
+	}
+	return remaining, nil
 }

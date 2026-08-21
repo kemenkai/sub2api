@@ -61,27 +61,25 @@ func TestSchedulerOutboxRepositoryFirstCreatedAtAfterReturnsNotFound(t *testing.
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestSchedulerOutboxRepositoryDeleteConsumedUpToUsesBoundedCTE(t *testing.T) {
+func TestSchedulerOutboxRepositoryDeleteConsumedUpToUsesBoundedSubquery(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
 	repo := &schedulerOutboxRepository{db: db}
 	const expectedSQL = `
-		WITH doomed AS (
+		DELETE FROM scheduler_outbox
+		WHERE id IN (
 			SELECT id
 			FROM scheduler_outbox
 			WHERE id <= $1
-				AND created_at < NOW() - INTERVAL '10 seconds'
+				AND created_at < $2
 			ORDER BY id ASC
-			LIMIT $2
+			LIMIT $3
 		)
-		DELETE FROM scheduler_outbox o
-		USING doomed d
-		WHERE o.id = d.id
 	`
 	mock.ExpectExec(regexp.QuoteMeta(expectedSQL)).
-		WithArgs(int64(42), 5000).
+		WithArgs(int64(42), sqlmock.AnyArg(), 5000).
 		WillReturnResult(sqlmock.NewResult(0, 17))
 
 	deleted, err := repo.DeleteConsumedUpTo(context.Background(), 42, 5000)
@@ -106,41 +104,28 @@ func TestSchedulerOutboxRepositoryDeleteConsumedUpToSkipsNonPositiveWatermark(t 
 }
 
 func TestSchedulerOutboxRepositoryTryAcquireCleanupLock(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-
-	repo := &schedulerOutboxRepository{db: db}
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock(hashtext('scheduler_outbox_cleanup'))")).
-		WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(true))
-	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_unlock(hashtext('scheduler_outbox_cleanup'))")).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+	// SQLite 版本改为进程内互斥锁，单进程内同一时刻只允许一个清理任务。
+	repo := &schedulerOutboxRepository{}
 
 	lease, acquired, err := repo.TryAcquireCleanupLock(context.Background())
 	require.NoError(t, err)
 	require.True(t, acquired)
 	require.NotNil(t, lease)
 
+	// 持有期间再次获取应失败。
+	second, acquiredAgain, err := repo.TryAcquireCleanupLock(context.Background())
+	require.NoError(t, err)
+	require.False(t, acquiredAgain)
+	require.Nil(t, second)
+
 	lease.Release()
 
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestSchedulerOutboxRepositoryTryAcquireCleanupLockUnavailable(t *testing.T) {
-	db, mock, err := sqlmock.New()
+	// 释放后可重新获取。
+	third, acquiredAfterRelease, err := repo.TryAcquireCleanupLock(context.Background())
 	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-
-	repo := &schedulerOutboxRepository{db: db}
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT pg_try_advisory_lock(hashtext('scheduler_outbox_cleanup'))")).
-		WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(false))
-
-	lease, acquired, err := repo.TryAcquireCleanupLock(context.Background())
-	require.NoError(t, err)
-	require.False(t, acquired)
-	require.Nil(t, lease)
-
-	require.NoError(t, mock.ExpectationsWereMet())
+	require.True(t, acquiredAfterRelease)
+	require.NotNil(t, third)
+	third.Release()
 }
 
 // buildSchedulerGroupPayload 在 groupIDs 为空时必须返回 untyped nil（any），

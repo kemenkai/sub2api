@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 type opsRepository struct {
@@ -257,7 +256,7 @@ SELECT
   COALESCE(a.name, ''),
   e.group_id,
   COALESCE(g.name, ''),
-  CASE WHEN e.client_ip IS NULL THEN NULL ELSE host(e.client_ip) END,
+  CASE WHEN e.client_ip IS NULL THEN NULL ELSE e.client_ip END,
   COALESCE(e.request_path, ''),
   e.stream,
   COALESCE(e.inbound_endpoint, ''),
@@ -424,7 +423,7 @@ SELECT
   e.upstream_status_code,
   COALESCE(e.upstream_error_message, ''),
   COALESCE(e.upstream_error_detail, ''),
-  COALESCE(e.upstream_errors::text, ''),
+  COALESCE(e.upstream_errors, ''),
   e.is_business_limited,
   e.user_id,
   COALESCE(u.email, ''),
@@ -433,7 +432,7 @@ SELECT
   COALESCE(a.name, ''),
   e.group_id,
   COALESCE(g.name, ''),
-  CASE WHEN e.client_ip IS NULL THEN NULL ELSE host(e.client_ip) END,
+  CASE WHEN e.client_ip IS NULL THEN NULL ELSE e.client_ip END,
   COALESCE(e.request_path, ''),
   e.stream,
   COALESCE(e.inbound_endpoint, ''),
@@ -645,22 +644,24 @@ func (r *opsRepository) BatchInsertSystemLogs(ctx context.Context, inputs []*ser
 	if err != nil {
 		return 0, err
 	}
-	stmt, err := tx.PrepareContext(ctx, pq.CopyIn(
-		"ops_system_logs",
-		"created_at",
-		"host",
-		"level",
-		"component",
-		"message",
-		"request_id",
-		"client_request_id",
-		"user_id",
-		"api_key_id",
-		"account_id",
-		"platform",
-		"model",
-		"extra",
-	))
+	// SQLite 无 COPY 协议（原 pq.CopyIn），改为事务内 prepared INSERT 批量写入。
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO ops_system_logs (
+  created_at,
+  host,
+  level,
+  component,
+  message,
+  request_id,
+  client_request_id,
+  user_id,
+  api_key_id,
+  account_id,
+  platform,
+  model,
+  extra
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+`)
 	if err != nil {
 		_ = tx.Rollback()
 		return 0, err
@@ -711,11 +712,6 @@ func (r *opsRepository) BatchInsertSystemLogs(ctx context.Context, inputs []*ser
 		inserted++
 	}
 
-	if _, err := stmt.ExecContext(ctx); err != nil {
-		_ = stmt.Close()
-		_ = tx.Rollback()
-		return inserted, err
-	}
 	if err := stmt.Close(); err != nil {
 		_ = tx.Rollback()
 		return inserted, err
@@ -770,7 +766,7 @@ SELECT
   l.account_id,
   COALESCE(l.platform, ''),
   COALESCE(l.model, ''),
-  COALESCE(l.extra::text, '{}')
+  COALESCE(l.extra, '{}')
 FROM ops_system_logs l
 ` + where + `
 ORDER BY l.created_at DESC, l.id DESC
@@ -885,10 +881,41 @@ INSERT INTO ops_system_log_cleanup_audits (
 
 var likePatternReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// escapeLikePattern 转义 LIKE/ILIKE 通配符（\ % _），避免用户输入被当作通配符。
-// Postgres 默认以反斜杠为转义符，无需额外 ESCAPE 子句。
+// escapeLikePattern 转义 LIKE 通配符（\ % _），避免用户输入被当作通配符。
+// 注意：SQLite 的 LIKE 默认无转义符，使用转义后模式的语句必须带 ESCAPE '\' 子句。
 func escapeLikePattern(s string) string {
 	return likePatternReplacer.Replace(s)
+}
+
+// opsAppendInts 把 ints 逐个追加到 args，并返回 "$k,$k+1,..." 形式的 IN 占位符列表。
+// 用于替代 PG 的 pq.Array + = ANY($n) 写法。
+func opsAppendInts(args *[]any, values []int) string {
+	placeholders := make([]string, 0, len(values))
+	for _, v := range values {
+		*args = append(*args, v)
+		placeholders = append(placeholders, "$"+itoa(len(*args)))
+	}
+	return strings.Join(placeholders, ",")
+}
+
+// opsAppendStrings 与 opsAppendInts 相同，针对 string 切片。
+func opsAppendStrings(args *[]any, values []string) string {
+	placeholders := make([]string, 0, len(values))
+	for _, v := range values {
+		*args = append(*args, v)
+		placeholders = append(placeholders, "$"+itoa(len(*args)))
+	}
+	return strings.Join(placeholders, ",")
+}
+
+// opsAppendInt64s 与 opsAppendInts 相同，针对 int64 切片。
+func opsAppendInt64s(args *[]any, values []int64) string {
+	placeholders := make([]string, 0, len(values))
+	for _, v := range values {
+		*args = append(*args, v)
+		placeholders = append(placeholders, "$"+itoa(len(*args)))
+	}
+	return strings.Join(placeholders, ",")
 }
 
 func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
@@ -977,13 +1004,11 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		clauses = append(clauses, "COALESCE(e.is_business_limited,false) = false")
 	}
 	if len(filter.StatusCodes) > 0 {
-		args = append(args, pq.Array(filter.StatusCodes))
-		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) IN ("+opsAppendInts(&args, filter.StatusCodes)+")")
 	} else if filter.StatusCodesOther {
 		// "Other" means: status codes not in the common list.
 		known := []int{400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504, 529}
-		args = append(args, pq.Array(known))
-		clauses = append(clauses, "NOT (COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+"))")
+		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) NOT IN ("+opsAppendInts(&args, known)+")")
 	}
 	// Exact correlation keys (preferred for request↔upstream linkage).
 	if rid := strings.TrimSpace(filter.RequestID); rid != "" {
@@ -999,14 +1024,14 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		like := "%" + q + "%"
 		args = append(args, like)
 		n := itoa(len(args))
-		clauses = append(clauses, "(e.request_id ILIKE $"+n+" OR e.client_request_id ILIKE $"+n+" OR e.error_message ILIKE $"+n+")")
+		clauses = append(clauses, "(e.request_id LIKE $"+n+" OR e.client_request_id LIKE $"+n+" OR e.error_message LIKE $"+n+")")
 	}
 
 	if userQuery := strings.TrimSpace(filter.UserQuery); userQuery != "" {
 		like := "%" + userQuery + "%"
 		args = append(args, like)
 		n := itoa(len(args))
-		clauses = append(clauses, "EXISTS (SELECT 1 FROM users u WHERE u.id = e.user_id AND u.email ILIKE $"+n+")")
+		clauses = append(clauses, "EXISTS (SELECT 1 FROM users u WHERE u.id = e.user_id AND u.email LIKE $"+n+")")
 	}
 
 	if filter.UserID != nil && *filter.UserID > 0 {
@@ -1021,7 +1046,7 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if m := strings.TrimSpace(filter.Model); m != "" {
 		if filter.ModelFuzzy {
 			args = append(args, "%"+escapeLikePattern(m)+"%")
-			clauses = append(clauses, "COALESCE(e.requested_model, e.model, '') ILIKE $"+itoa(len(args)))
+			clauses = append(clauses, "COALESCE(e.requested_model, e.model, '') LIKE $"+itoa(len(args))+" ESCAPE '\\'")
 		} else {
 			args = append(args, m)
 			clauses = append(clauses, "COALESCE(e.requested_model, e.model, '') = $"+itoa(len(args)))
@@ -1031,12 +1056,10 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		clauses = append(clauses, "COALESCE(e.is_count_tokens, false) = false")
 	}
 	if len(filter.ErrorPhasesAny) > 0 {
-		args = append(args, pq.Array(filter.ErrorPhasesAny))
-		clauses = append(clauses, "e.error_phase = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, "e.error_phase IN ("+opsAppendStrings(&args, filter.ErrorPhasesAny)+")")
 	}
 	if len(filter.ErrorTypesAny) > 0 {
-		args = append(args, pq.Array(filter.ErrorTypesAny))
-		clauses = append(clauses, "e.error_type = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, "e.error_type IN ("+opsAppendStrings(&args, filter.ErrorTypesAny)+")")
 	}
 
 	return "WHERE " + strings.Join(clauses, " AND "), args
@@ -1135,7 +1158,7 @@ func buildOpsSystemLogsWhere(filter *service.OpsSystemLogFilter) (string, []any,
 			like := "%" + v + "%"
 			args = append(args, like)
 			n := itoa(len(args))
-			clauses = append(clauses, "(l.message ILIKE $"+n+" OR COALESCE(l.request_id,'') ILIKE $"+n+" OR COALESCE(l.client_request_id,'') ILIKE $"+n+" OR COALESCE(l.extra::text,'') ILIKE $"+n+")")
+			clauses = append(clauses, "(l.message LIKE $"+n+" OR COALESCE(l.request_id,'') LIKE $"+n+" OR COALESCE(l.client_request_id,'') LIKE $"+n+" OR COALESCE(l.extra,'') LIKE $"+n+")")
 			hasConstraint = true
 		}
 	}

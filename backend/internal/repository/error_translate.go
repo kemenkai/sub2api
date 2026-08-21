@@ -8,7 +8,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/lib/pq"
+	"modernc.org/sqlite"
 )
 
 // clientFromContext 从 context 中获取事务 client，如果不存在则返回默认 client。
@@ -71,27 +71,38 @@ func translatePersistenceError(err error, notFound, conflict *infraerrors.Applic
 // isUniqueConstraintViolation 判断错误是否为唯一约束冲突。
 //
 // 支持多种检测方式：
-//  1. PostgreSQL 特定错误码 23505（唯一约束冲突）
+//  1. SQLite 错误码 SQLITE_CONSTRAINT_PRIMARYKEY(1555) / SQLITE_CONSTRAINT_UNIQUE(2067)
 //  2. 错误消息中包含的通用关键词
-//
-// 这种多层次的检测确保了对不同数据库驱动和 ORM 的兼容性。
 func isUniqueConstraintViolation(err error) bool {
 	if err == nil {
 		return false
 	}
 
-	// 优先检测 PostgreSQL 特定错误码（最精确）。
-	// 错误码 23505 对应 unique_violation。
-	// 参考：https://www.postgresql.org/docs/current/errcodes-appendix.html
-	var pgErr *pq.Error
-	if errors.As(err, &pgErr) {
-		return pgErr.Code == "23505"
+	// 优先检测 SQLite 驱动特定错误码（最精确）。
+	// modernc.org/sqlite 的 *sqlite.Error.Code() 返回扩展错误码：
+	//   1555 = SQLITE_CONSTRAINT_PRIMARYKEY, 2067 = SQLITE_CONSTRAINT_UNIQUE
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr != nil {
+		code := sqliteErr.Code()
+		return code == 1555 || code == 2067
 	}
 
 	// 回退到错误消息检测（兼容其他场景）。
-	// 这些关键词覆盖了 PostgreSQL、MySQL 等主流数据库的错误消息。
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "duplicate key") ||
 		strings.Contains(msg, "unique constraint") ||
 		strings.Contains(msg, "duplicate entry")
+}
+
+// isForeignKeyConstraintViolation 判断错误是否为外键约束冲突。
+// SQLite 错误码：787 = SQLITE_CONSTRAINT_FOREIGNKEY。
+func isForeignKeyConstraintViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr != nil {
+		return sqliteErr.Code() == 787
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "foreign key constraint")
 }

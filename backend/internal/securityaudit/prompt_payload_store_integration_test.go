@@ -2,23 +2,15 @@ package securityaudit
 
 import (
 	"context"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRedisPayloadStoreRoundTripTTLNamespaceAndDelete(t *testing.T) {
-	address := strings.TrimSpace(os.Getenv(promptAuditRedisTestEnv))
-	if address == "" {
-		t.Skip(promptAuditRedisTestEnv + " is not set")
-	}
-	client := redis.NewClient(&redis.Options{Addr: address})
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	store := NewRedisPayloadStore(client)
+	// 单进程内存实现：不再需要外部 Redis，直接测试语义。
+	store := NewRedisPayloadStore()
 	ctx := context.Background()
 	const jobID int64 = 987654321
 	const canary = "PROMPT_CANARY_REDIS_ONLY_PAYLOAD"
@@ -28,23 +20,18 @@ func TestRedisPayloadStoreRoundTripTTLNamespaceAndDelete(t *testing.T) {
 	value, err := store.Get(ctx, jobID)
 	require.NoError(t, err)
 	require.Equal(t, canary, value)
-	ttl, err := client.TTL(ctx, payloadKey(jobID)).Result()
-	require.NoError(t, err)
+	_, expiresAt, found := store.store.GetWithExpiration(payloadKey(jobID))
+	require.True(t, found)
+	ttl := time.Until(expiresAt)
 	require.Greater(t, ttl, time.Duration(0))
 	require.LessOrEqual(t, ttl, DefaultPayloadTTL)
 	require.NoError(t, store.Delete(ctx, jobID))
 	_, err = store.Get(ctx, jobID)
-	require.ErrorIs(t, err, redis.Nil)
+	require.ErrorIs(t, err, ErrPayloadNotFound)
 }
 
 func TestPromptRuntimeAggregatesConfigWorkersQueueRedisEndpointsAndGuardMetrics(t *testing.T) {
-	address := strings.TrimSpace(os.Getenv(promptAuditRedisTestEnv))
-	if address == "" {
-		t.Skip(promptAuditRedisTestEnv + " is not set")
-	}
 	db := openPromptAuditIntegrationDB(t)
-	client := redis.NewClient(&redis.Options{Addr: address})
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
 
 	config := &fakeConfigStore{active: true, cfg: ActiveConfig{
 		RiskControlEnabled: true, Enabled: true, WorkerCount: 3, QueueCapacity: 123,
@@ -58,7 +45,7 @@ func TestPromptRuntimeAggregatesConfigWorkersQueueRedisEndpointsAndGuardMetrics(
 	service := NewPromptService(
 		config,
 		NewPostgreSQLRepository(db),
-		NewRedisPayloadStore(client),
+		NewRedisPayloadStore(),
 		NewOpenAICompatibleScanner(),
 		metrics,
 	)

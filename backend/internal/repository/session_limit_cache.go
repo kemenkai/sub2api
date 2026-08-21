@@ -3,28 +3,22 @@ package repository
 import (
 	"context"
 	"fmt"
-	"log"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 // 会话限制缓存常量定义
 //
-// 设计说明：
-// 使用 Redis 有序集合（Sorted Set）跟踪每个账号的活跃会话：
-// - Key: session_limit:account:{accountID}
-// - Member: sessionUUID（从 metadata.user_id 中提取）
-// - Score: Unix 时间戳（会话最后活跃时间）
-//
-// 通过 ZREMRANGEBYSCORE 自动清理过期会话，无需手动管理 TTL
+// 进程内实现说明（SQLite-only 单机单进程部署）：
+// 原 Redis 方案用 Sorted Set（member=sessionUUID, score=最后活跃 Unix 秒）
+// 配合 ZREMRANGEBYSCORE 惰性清理过期会话。单进程下退化为
+// map[accountID]map[sessionUUID]lastActiveUnix，互斥锁保证原子性，
+// 过期判定与上限检查语义与原 Lua 脚本完全一致（score <= now-idleTimeout 视为过期）。
+// 窗口费用缓存仍走 memoryStore（30s TTL）。
 const (
-	// 会话限制键前缀
-	// 格式: session_limit:account:{accountID}
-	sessionLimitKeyPrefix = "session_limit:account:"
-
 	// 窗口费用缓存键前缀
 	// 格式: window_cost:account:{accountID}
 	windowCostKeyPrefix = "window_cost:account:"
@@ -33,231 +27,127 @@ const (
 	windowCostCacheTTL = 30 * time.Second
 )
 
-var (
-	// registerSessionScript 注册会话活动
-	// 使用 Redis TIME 命令获取服务器时间，避免多实例时钟不同步
-	// KEYS[1] = session_limit:account:{accountID}
-	// ARGV[1] = maxSessions
-	// ARGV[2] = idleTimeout（秒）
-	// ARGV[3] = sessionUUID
-	// 返回: 1 = 允许, 0 = 拒绝
-	registerSessionScript = redis.NewScript(`
-		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
-		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
-		redis.replicate_commands()
-		local key = KEYS[1]
-		local maxSessions = tonumber(ARGV[1])
-		local idleTimeout = tonumber(ARGV[2])
-		local sessionUUID = ARGV[3]
-
-		-- 使用 Redis 服务器时间，确保多实例时钟一致
-		local timeResult = redis.call('TIME')
-		local now = tonumber(timeResult[1])
-		local expireBefore = now - idleTimeout
-
-		-- 清理过期会话
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-
-		-- 检查会话是否已存在（支持刷新时间戳）
-		local exists = redis.call('ZSCORE', key, sessionUUID)
-		if exists ~= false then
-			-- 会话已存在，刷新时间戳
-			redis.call('ZADD', key, now, sessionUUID)
-			redis.call('EXPIRE', key, idleTimeout + 60)
-			return 1
-		end
-
-		-- 检查是否达到会话数量上限
-		local count = redis.call('ZCARD', key)
-		if count < maxSessions then
-			-- 未达上限，添加新会话
-			redis.call('ZADD', key, now, sessionUUID)
-			redis.call('EXPIRE', key, idleTimeout + 60)
-			return 1
-		end
-
-		-- 达到上限，拒绝新会话
-		return 0
-	`)
-
-	// refreshSessionScript 刷新会话时间戳
-	// KEYS[1] = session_limit:account:{accountID}
-	// ARGV[1] = idleTimeout（秒）
-	// ARGV[2] = sessionUUID
-	refreshSessionScript = redis.NewScript(`
-		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
-		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
-		redis.replicate_commands()
-		local key = KEYS[1]
-		local idleTimeout = tonumber(ARGV[1])
-		local sessionUUID = ARGV[2]
-
-		local timeResult = redis.call('TIME')
-		local now = tonumber(timeResult[1])
-
-		-- 检查会话是否存在
-		local exists = redis.call('ZSCORE', key, sessionUUID)
-		if exists ~= false then
-			redis.call('ZADD', key, now, sessionUUID)
-			redis.call('EXPIRE', key, idleTimeout + 60)
-		end
-		return 1
-	`)
-
-	// getActiveSessionCountScript 获取活跃会话数
-	// KEYS[1] = session_limit:account:{accountID}
-	// ARGV[1] = idleTimeout（秒）
-	getActiveSessionCountScript = redis.NewScript(`
-		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
-		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
-		redis.replicate_commands()
-		local key = KEYS[1]
-		local idleTimeout = tonumber(ARGV[1])
-
-		local timeResult = redis.call('TIME')
-		local now = tonumber(timeResult[1])
-		local expireBefore = now - idleTimeout
-
-		-- 清理过期会话
-		redis.call('ZREMRANGEBYSCORE', key, '-inf', expireBefore)
-
-		return redis.call('ZCARD', key)
-	`)
-
-	// isSessionActiveScript 检查会话是否活跃
-	// KEYS[1] = session_limit:account:{accountID}
-	// ARGV[1] = idleTimeout（秒）
-	// ARGV[2] = sessionUUID
-	isSessionActiveScript = redis.NewScript(`
-		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
-		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
-		redis.replicate_commands()
-		local key = KEYS[1]
-		local idleTimeout = tonumber(ARGV[1])
-		local sessionUUID = ARGV[2]
-
-		local timeResult = redis.call('TIME')
-		local now = tonumber(timeResult[1])
-		local expireBefore = now - idleTimeout
-
-		-- 获取会话的时间戳
-		local score = redis.call('ZSCORE', key, sessionUUID)
-		if score == false then
-			return 0
-		end
-
-		-- 检查是否过期
-		if tonumber(score) <= expireBefore then
-			return 0
-		end
-
-		return 1
-	`)
-)
-
 type sessionLimitCache struct {
-	rdb                *redis.Client
-	defaultIdleTimeout time.Duration // 默认空闲超时（用于 GetActiveSessionCount）
+	store              *memoryStore // 窗口费用缓存底座
+	mu                 sync.Mutex
+	sessions           map[int64]map[string]int64 // accountID -> sessionUUID -> 最后活跃 Unix 秒
+	defaultIdleTimeout time.Duration              // 默认空闲超时（用于 GetActiveSessionCount）
 }
 
 // NewSessionLimitCache 创建会话限制缓存
 // defaultIdleTimeoutMinutes: 默认空闲超时时间（分钟），用于无参数查询
-func NewSessionLimitCache(rdb *redis.Client, defaultIdleTimeoutMinutes int) service.SessionLimitCache {
+func NewSessionLimitCache(store *memoryStore, defaultIdleTimeoutMinutes int) service.SessionLimitCache {
 	if defaultIdleTimeoutMinutes <= 0 {
 		defaultIdleTimeoutMinutes = 5 // 默认 5 分钟
 	}
 
-	// 预加载 Lua 脚本到 Redis，避免 Pipeline 中出现 NOSCRIPT 错误
-	ctx := context.Background()
-	scripts := []*redis.Script{
-		registerSessionScript,
-		refreshSessionScript,
-		getActiveSessionCountScript,
-		isSessionActiveScript,
-	}
-	for _, script := range scripts {
-		if err := script.Load(ctx, rdb).Err(); err != nil {
-			log.Printf("[SessionLimitCache] Failed to preload Lua script: %v", err)
-		}
-	}
-
 	return &sessionLimitCache{
-		rdb:                rdb,
+		store:              store,
+		sessions:           make(map[int64]map[string]int64),
 		defaultIdleTimeout: time.Duration(defaultIdleTimeoutMinutes) * time.Minute,
 	}
 }
 
-// sessionLimitKey 生成会话限制的 Redis 键
-func sessionLimitKey(accountID int64) string {
-	return fmt.Sprintf("%s%d", sessionLimitKeyPrefix, accountID)
-}
-
-// windowCostKey 生成窗口费用缓存的 Redis 键
+// windowCostKey 生成窗口费用缓存的键
 func windowCostKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", windowCostKeyPrefix, accountID)
 }
 
+// resolveIdleTimeoutSeconds 解析空闲超时秒数；非法值回退默认超时。
+func (c *sessionLimitCache) resolveIdleTimeoutSeconds(idleTimeout time.Duration) int64 {
+	idleTimeoutSeconds := int64(idleTimeout.Seconds())
+	if idleTimeoutSeconds <= 0 {
+		idleTimeoutSeconds = int64(c.defaultIdleTimeout.Seconds())
+	}
+	return idleTimeoutSeconds
+}
+
+// pruneExpiredLocked 惰性清理某账号的过期会话（score <= expireBefore 视为过期，
+// 与原 ZREMRANGEBYSCORE key -inf expireBefore 一致）。调用方须持有 c.mu。
+func pruneExpiredLocked(sessions map[string]int64, expireBefore int64) {
+	for uuid, lastActive := range sessions {
+		if lastActive <= expireBefore {
+			delete(sessions, uuid)
+		}
+	}
+}
+
 // RegisterSession 注册会话活动
-func (c *sessionLimitCache) RegisterSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (bool, error) {
+func (c *sessionLimitCache) RegisterSession(_ context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (bool, error) {
 	if sessionUUID == "" || maxSessions <= 0 {
 		return true, nil // 无效参数，默认允许
 	}
 
-	key := sessionLimitKey(accountID)
-	idleTimeoutSeconds := int(idleTimeout.Seconds())
-	if idleTimeoutSeconds <= 0 {
-		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
+	idleTimeoutSeconds := c.resolveIdleTimeoutSeconds(idleTimeout)
+	now := time.Now().Unix()
+	expireBefore := now - idleTimeoutSeconds
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	sessions := c.sessions[accountID]
+	if sessions == nil {
+		sessions = make(map[string]int64)
+		c.sessions[accountID] = sessions
+	}
+	pruneExpiredLocked(sessions, expireBefore)
+
+	if _, exists := sessions[sessionUUID]; exists {
+		// 会话已存在，刷新时间戳
+		sessions[sessionUUID] = now
+		return true, nil
 	}
 
-	result, err := registerSessionScript.Run(ctx, c.rdb, []string{key}, maxSessions, idleTimeoutSeconds, sessionUUID).Int()
-	if err != nil {
-		return true, err // 失败开放：缓存错误时允许请求通过
+	if len(sessions) < maxSessions {
+		sessions[sessionUUID] = now
+		return true, nil
 	}
-	return result == 1, nil
+
+	// 达到上限，拒绝新会话
+	return false, nil
 }
 
 // RefreshSession 刷新会话时间戳
-func (c *sessionLimitCache) RefreshSession(ctx context.Context, accountID int64, sessionUUID string, idleTimeout time.Duration) error {
+func (c *sessionLimitCache) RefreshSession(_ context.Context, accountID int64, sessionUUID string, _ time.Duration) error {
 	if sessionUUID == "" {
 		return nil
 	}
 
-	key := sessionLimitKey(accountID)
-	idleTimeoutSeconds := int(idleTimeout.Seconds())
-	if idleTimeoutSeconds <= 0 {
-		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
-	}
+	now := time.Now().Unix()
 
-	_, err := refreshSessionScript.Run(ctx, c.rdb, []string{key}, idleTimeoutSeconds, sessionUUID).Result()
-	return err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sessions, ok := c.sessions[accountID]; ok {
+		if _, exists := sessions[sessionUUID]; exists {
+			sessions[sessionUUID] = now
+		}
+	}
+	return nil
 }
 
 // GetActiveSessionCount 获取活跃会话数
-func (c *sessionLimitCache) GetActiveSessionCount(ctx context.Context, accountID int64) (int, error) {
-	key := sessionLimitKey(accountID)
-	idleTimeoutSeconds := int(c.defaultIdleTimeout.Seconds())
+func (c *sessionLimitCache) GetActiveSessionCount(_ context.Context, accountID int64) (int, error) {
+	expireBefore := time.Now().Unix() - int64(c.defaultIdleTimeout.Seconds())
 
-	result, err := getActiveSessionCountScript.Run(ctx, c.rdb, []string{key}, idleTimeoutSeconds).Int()
-	if err != nil {
-		return 0, err
-	}
-	return result, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sessions := c.sessions[accountID]
+	pruneExpiredLocked(sessions, expireBefore)
+	return len(sessions), nil
 }
 
 // GetActiveSessionCountBatch 批量获取多个账号的活跃会话数
-func (c *sessionLimitCache) GetActiveSessionCountBatch(ctx context.Context, accountIDs []int64, idleTimeouts map[int64]time.Duration) (map[int64]int, error) {
+func (c *sessionLimitCache) GetActiveSessionCountBatch(_ context.Context, accountIDs []int64, idleTimeouts map[int64]time.Duration) (map[int64]int, error) {
 	if len(accountIDs) == 0 {
 		return make(map[int64]int), nil
 	}
 
 	results := make(map[int64]int, len(accountIDs))
+	now := time.Now().Unix()
 
-	// 使用 pipeline 批量执行
-	pipe := c.rdb.Pipeline()
-
-	cmds := make(map[int64]*redis.Cmd, len(accountIDs))
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, accountID := range accountIDs {
-		key := sessionLimitKey(accountID)
 		// 使用各账号自己的 idleTimeout，如果没有则用默认值
 		idleTimeout := c.defaultIdleTimeout
 		if idleTimeouts != nil {
@@ -265,90 +155,68 @@ func (c *sessionLimitCache) GetActiveSessionCountBatch(ctx context.Context, acco
 				idleTimeout = t
 			}
 		}
-		idleTimeoutSeconds := int(idleTimeout.Seconds())
-		cmds[accountID] = getActiveSessionCountScript.Run(ctx, pipe, []string{key}, idleTimeoutSeconds)
-	}
-
-	// 执行 pipeline，即使部分失败也尝试获取成功的结果
-	_, _ = pipe.Exec(ctx)
-
-	for accountID, cmd := range cmds {
-		if result, err := cmd.Int(); err == nil {
-			results[accountID] = result
-		}
+		expireBefore := now - int64(idleTimeout.Seconds())
+		sessions := c.sessions[accountID]
+		pruneExpiredLocked(sessions, expireBefore)
+		results[accountID] = len(sessions)
 	}
 
 	return results, nil
 }
 
 // IsSessionActive 检查会话是否活跃
-func (c *sessionLimitCache) IsSessionActive(ctx context.Context, accountID int64, sessionUUID string) (bool, error) {
+func (c *sessionLimitCache) IsSessionActive(_ context.Context, accountID int64, sessionUUID string) (bool, error) {
 	if sessionUUID == "" {
 		return false, nil
 	}
 
-	key := sessionLimitKey(accountID)
-	idleTimeoutSeconds := int(c.defaultIdleTimeout.Seconds())
+	expireBefore := time.Now().Unix() - int64(c.defaultIdleTimeout.Seconds())
 
-	result, err := isSessionActiveScript.Run(ctx, c.rdb, []string{key}, idleTimeoutSeconds, sessionUUID).Int()
-	if err != nil {
-		return false, err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lastActive, exists := c.sessions[accountID][sessionUUID]
+	if !exists {
+		return false, nil
 	}
-	return result == 1, nil
+	// 与原 isSessionActiveScript 一致：score <= expireBefore 视为过期
+	return lastActive > expireBefore, nil
 }
 
 // ========== 5h窗口费用缓存实现 ==========
 
 // GetWindowCost 获取缓存的窗口费用
-func (c *sessionLimitCache) GetWindowCost(ctx context.Context, accountID int64) (float64, bool, error) {
-	key := windowCostKey(accountID)
-	val, err := c.rdb.Get(ctx, key).Float64()
-	if err == redis.Nil {
+func (c *sessionLimitCache) GetWindowCost(_ context.Context, accountID int64) (float64, bool, error) {
+	val, found := c.store.Get(windowCostKey(accountID))
+	if !found {
 		return 0, false, nil // 缓存未命中
 	}
+	cost, err := strconv.ParseFloat(val, 64)
 	if err != nil {
 		return 0, false, err
 	}
-	return val, true, nil
+	return cost, true, nil
 }
 
 // SetWindowCost 设置窗口费用缓存
-func (c *sessionLimitCache) SetWindowCost(ctx context.Context, accountID int64, cost float64) error {
-	key := windowCostKey(accountID)
-	return c.rdb.Set(ctx, key, cost, windowCostCacheTTL).Err()
+func (c *sessionLimitCache) SetWindowCost(_ context.Context, accountID int64, cost float64) error {
+	c.store.Set(windowCostKey(accountID), strconv.FormatFloat(cost, 'f', -1, 64), windowCostCacheTTL)
+	return nil
 }
 
 // GetWindowCostBatch 批量获取窗口费用缓存
-func (c *sessionLimitCache) GetWindowCostBatch(ctx context.Context, accountIDs []int64) (map[int64]float64, error) {
+func (c *sessionLimitCache) GetWindowCostBatch(_ context.Context, accountIDs []int64) (map[int64]float64, error) {
 	if len(accountIDs) == 0 {
 		return make(map[int64]float64), nil
 	}
 
-	// 构建批量查询的 keys
-	keys := make([]string, len(accountIDs))
-	for i, accountID := range accountIDs {
-		keys[i] = windowCostKey(accountID)
-	}
-
-	// 使用 MGET 批量获取
-	vals, err := c.rdb.MGet(ctx, keys...).Result()
-	if err != nil {
-		return nil, err
-	}
-
 	results := make(map[int64]float64, len(accountIDs))
-	for i, val := range vals {
-		if val == nil {
+	for _, accountID := range accountIDs {
+		val, found := c.store.Get(windowCostKey(accountID))
+		if !found {
 			continue // 缓存未命中
 		}
-		// 尝试解析为 float64
-		switch v := val.(type) {
-		case string:
-			if cost, err := strconv.ParseFloat(v, 64); err == nil {
-				results[accountIDs[i]] = cost
-			}
-		case float64:
-			results[accountIDs[i]] = v
+		if cost, err := strconv.ParseFloat(val, 64); err == nil {
+			results[accountID] = cost
 		}
 	}
 

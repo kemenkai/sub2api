@@ -3,7 +3,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -16,74 +15,12 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// usageLogInsertArgTypes must stay in the same order as:
+// usageLogInsertPrepared.args 的顺序必须与以下三处保持一致：
 //  1. prepareUsageLogInsert().args
-//  2. every INSERT/CTE VALUES column list in this file
-//  3. execUsageLogInsertNoResult placeholder positions
-//  4. scanUsageLog selected column order (via usageLogSelectColumns)
+//  2. 本文件中每个 INSERT/VALUES 的列清单
+//  3. scanUsageLog 选取的列顺序（经由 usageLogSelectColumns）
 //
-// When adding a usage_logs column, update all of those call sites together.
-var usageLogInsertArgTypes = [...]string{
-	"bigint",      // user_id
-	"bigint",      // api_key_id
-	"bigint",      // account_id
-	"text",        // request_id
-	"text",        // model
-	"text",        // requested_model
-	"text",        // upstream_model
-	"text",        // upstream_response_model
-	"boolean",     // upstream_model_mismatch
-	"bigint",      // group_id
-	"bigint",      // subscription_id
-	"integer",     // input_tokens
-	"integer",     // output_tokens
-	"integer",     // cache_creation_tokens
-	"integer",     // cache_read_tokens
-	"integer",     // cache_creation_5m_tokens
-	"integer",     // cache_creation_1h_tokens
-	"integer",     // image_output_tokens
-	"numeric",     // image_output_cost
-	"integer",     // image_input_tokens
-	"numeric",     // image_input_cost
-	"numeric",     // input_cost
-	"numeric",     // output_cost
-	"numeric",     // cache_creation_cost
-	"numeric",     // cache_read_cost
-	"numeric",     // total_cost
-	"numeric",     // actual_cost
-	"numeric",     // rate_multiplier
-	"numeric",     // account_rate_multiplier
-	"smallint",    // billing_type
-	"smallint",    // request_type
-	"boolean",     // stream
-	"boolean",     // openai_ws_mode
-	"integer",     // duration_ms
-	"integer",     // first_token_ms
-	"text",        // user_agent
-	"text",        // ip_address
-	"integer",     // image_count
-	"text",        // image_size
-	"text",        // image_input_size
-	"text",        // image_output_size
-	"text",        // image_size_source
-	"jsonb",       // image_size_breakdown
-	"integer",     // video_count
-	"text",        // video_resolution
-	"integer",     // video_duration_seconds
-	"text",        // service_tier
-	"text",        // reasoning_effort
-	"text",        // inbound_endpoint
-	"text",        // upstream_endpoint
-	"boolean",     // cache_ttl_overridden
-	"boolean",     // long_context_billing_applied
-	"bigint",      // channel_id
-	"text",        // model_mapping_chain
-	"text",        // billing_tier
-	"text",        // billing_mode
-	"numeric",     // account_stats_cost
-	"text",        // session_id
-	"timestamptz", // created_at
-}
+// 新增 usage_logs 列时需要同步更新以上各处。
 
 const (
 	usageLogCreateBatchMaxSize  = 64
@@ -120,20 +57,13 @@ type usageLogInsertPrepared struct {
 	requestID      string
 	rateMultiplier float64
 	requestType    int16
+	groupID        *int64
 	args           []any
 }
 
 type usageLogBatchState struct {
 	ID        int64
 	CreatedAt time.Time
-}
-
-type usageLogBatchRow struct {
-	RequestID string    `json:"request_id"`
-	APIKeyID  int64     `json:"api_key_id"`
-	ID        int64     `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	Inserted  bool      `json:"inserted"`
 }
 
 type usageLogCreateShared struct {
@@ -306,6 +236,10 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 		}
 	}
 	log.RateMultiplier = prepared.rateMultiplier
+	// 触发器移植（原 PG 迁移 222 的 INSERT 失效触发器）：新行落入已发布日桶时后退水位。
+	if err := invalidateGroupUsageRollupsForInsertedLog(ctx, sqlq, log.GroupID, log.CreatedAt); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -602,6 +536,8 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 	query, args := buildUsageLogBestEffortInsertQuery(preparedList)
 	if _, err := db.ExecContext(ctx, query, args...); err != nil {
 		logger.LegacyPrintf("repository.usage_log", "best-effort batch insert failed: %v", err)
+		var earliestInsertedAt time.Time
+		hasGroupRows := false
 		for _, group := range groupOrder {
 			singleErr := execUsageLogInsertNoResult(ctx, db, group.prepared)
 			if singleErr != nil {
@@ -609,11 +545,36 @@ func (r *usageLogRepository) flushBestEffortBatch(db *sql.DB, batch []usageLogBe
 			} else if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
 				r.bestEffortRecent.SetDefault(group.key, struct{}{})
 			}
+			if singleErr == nil && group.prepared.groupID != nil {
+				hasGroupRows = true
+				if earliestInsertedAt.IsZero() || group.prepared.createdAt.Before(earliestInsertedAt) {
+					earliestInsertedAt = group.prepared.createdAt
+				}
+			}
 			for _, req := range group.reqs {
 				sendUsageLogBestEffortResult(req.resultCh, singleErr)
 			}
 		}
+		// 触发器移植（原 PG 迁移 222 的 INSERT 失效触发器），best-effort 失败兜底路径。
+		if invErr := invalidateGroupUsageRollupsForInsertedAt(ctx, db, hasGroupRows, earliestInsertedAt); invErr != nil {
+			logger.LegacyPrintf("repository.usage_log", "best-effort rollup invalidation failed: %v", invErr)
+		}
 		return
+	}
+	// 触发器移植（原 PG 迁移 222 的 INSERT 失效触发器）：批量插入成功路径。
+	var earliestInsertedAt time.Time
+	hasGroupRows := false
+	for _, prepared := range preparedList {
+		if prepared.groupID == nil {
+			continue
+		}
+		hasGroupRows = true
+		if earliestInsertedAt.IsZero() || prepared.createdAt.Before(earliestInsertedAt) {
+			earliestInsertedAt = prepared.createdAt
+		}
+	}
+	if invErr := invalidateGroupUsageRollupsForInsertedAt(ctx, db, hasGroupRows, earliestInsertedAt); invErr != nil {
+		logger.LegacyPrintf("repository.usage_log", "best-effort rollup invalidation failed: %v", invErr)
 	}
 	for _, group := range groupOrder {
 		if group.prepared.requestID != "" && r != nil && r.bestEffortRecent != nil {
@@ -649,27 +610,83 @@ func (r *usageLogRepository) batchInsertUsageLogs(db *sql.DB, keys []string, pre
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query, args := buildUsageLogBatchInsertQuery(keys, preparedByKey)
-	var payload []byte
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&payload); err != nil {
+	// SQLite 不支持 CTE 内嵌 INSERT（data-modifying CTE），
+	// 原 PG 实现（inserted/resolved CTE + json_agg 回传）拆为：
+	// 事务内一次多行 INSERT ... ON CONFLICT DO NOTHING RETURNING，
+	// 再对未插入（即已存在）的 key 逐条回查，最后在 Go 侧组装结果。
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
 		return nil, nil, true, err
 	}
-	var rows []usageLogBatchRow
-	if err := json.Unmarshal(payload, &rows); err != nil {
-		return nil, nil, false, err
+	defer func() { _ = tx.Rollback() }()
+
+	query, args := buildUsageLogBatchInsertQuery(keys, preparedByKey)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, true, err
 	}
 	insertedMap := make(map[string]bool, len(keys))
 	stateMap := make(map[string]usageLogBatchState, len(keys))
-	for _, row := range rows {
-		key := usageLogBatchKey(row.RequestID, row.APIKeyID)
-		insertedMap[key] = row.Inserted
-		stateMap[key] = usageLogBatchState{
-			ID:        row.ID,
-			CreatedAt: row.CreatedAt,
+	for rows.Next() {
+		var requestID string
+		var apiKeyID int64
+		var state usageLogBatchState
+		if err := rows.Scan(&requestID, &apiKeyID, &state.ID, &state.CreatedAt); err != nil {
+			_ = rows.Close()
+			return nil, nil, false, err
+		}
+		key := usageLogBatchKey(requestID, apiKeyID)
+		insertedMap[key] = true
+		stateMap[key] = state
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, false, err
+	}
+
+	for _, key := range keys {
+		if _, ok := stateMap[key]; ok {
+			continue
+		}
+		prepared := preparedByKey[key]
+		var state usageLogBatchState
+		err := tx.QueryRowContext(ctx,
+			"SELECT id, created_at FROM usage_logs WHERE request_id = $1 AND api_key_id = $2",
+			prepared.requestID, prepared.args[1],
+		).Scan(&state.ID, &state.CreatedAt)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil, false, fmt.Errorf("usage log batch state missing for key=%s", key)
+			}
+			return nil, nil, false, err
+		}
+		stateMap[key] = state
+	}
+
+	// 触发器移植（原 PG 迁移 222 的 INSERT 失效触发器）：取本次实际插入且带分组
+	// 的行的最早 created_at，同事务内条件回退水位。
+	var earliestInsertedAt time.Time
+	hasGroupRows := false
+	for key := range insertedMap {
+		prepared := preparedByKey[key]
+		state := stateMap[key]
+		if prepared.groupID == nil {
+			continue
+		}
+		hasGroupRows = true
+		if earliestInsertedAt.IsZero() || state.CreatedAt.Before(earliestInsertedAt) {
+			earliestInsertedAt = state.CreatedAt
 		}
 	}
-	if len(stateMap) != len(keys) {
-		return insertedMap, stateMap, false, fmt.Errorf("usage log batch state count mismatch: got=%d want=%d", len(stateMap), len(keys))
+	if err := invalidateGroupUsageRollupsForInsertedAt(ctx, tx, hasGroupRows, earliestInsertedAt); err != nil {
+		return nil, nil, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, true, err
 	}
 	return insertedMap, stateMap, false, nil
 }
@@ -677,348 +694,6 @@ func (r *usageLogRepository) batchInsertUsageLogs(db *sql.DB, keys []string, pre
 func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usageLogInsertPrepared) (string, []any) {
 	var query strings.Builder
 	_, _ = query.WriteString(`
-		WITH input (
-			input_idx,
-			user_id,
-			api_key_id,
-			account_id,
-			request_id,
-			model,
-			requested_model,
-			upstream_model,
-			upstream_response_model,
-			upstream_model_mismatch,
-			group_id,
-			subscription_id,
-			input_tokens,
-			output_tokens,
-			cache_creation_tokens,
-			cache_read_tokens,
-			cache_creation_5m_tokens,
-			cache_creation_1h_tokens,
-			image_output_tokens,
-			image_output_cost,
-			image_input_tokens,
-			image_input_cost,
-			input_cost,
-			output_cost,
-			cache_creation_cost,
-			cache_read_cost,
-			total_cost,
-			actual_cost,
-			rate_multiplier,
-			account_rate_multiplier,
-			billing_type,
-			request_type,
-			stream,
-			openai_ws_mode,
-			duration_ms,
-			first_token_ms,
-			user_agent,
-			ip_address,
-			image_count,
-			image_size,
-			image_input_size,
-			image_output_size,
-			image_size_source,
-			image_size_breakdown,
-			video_count,
-			video_resolution,
-			video_duration_seconds,
-			service_tier,
-			reasoning_effort,
-			inbound_endpoint,
-			upstream_endpoint,
-			cache_ttl_overridden,
-			long_context_billing_applied,
-			channel_id,
-			model_mapping_chain,
-			billing_tier,
-			billing_mode,
-			account_stats_cost,
-			session_id,
-			created_at
-		) AS (VALUES `)
-
-	// Each batch row prepends the synthetic input_index before the 59
-	// usage-log column values.
-	args := make([]any, 0, len(keys)*60)
-	argPos := 1
-	for idx, key := range keys {
-		if idx > 0 {
-			_, _ = query.WriteString(",")
-		}
-		_, _ = query.WriteString("(")
-		_, _ = query.WriteString("$")
-		_, _ = query.WriteString(strconv.Itoa(argPos))
-		args = append(args, idx)
-		argPos++
-		prepared := preparedByKey[key]
-		for i := 0; i < len(prepared.args); i++ {
-			_, _ = query.WriteString(",")
-			_, _ = query.WriteString("$")
-			_, _ = query.WriteString(strconv.Itoa(argPos))
-			if i < len(usageLogInsertArgTypes) {
-				_, _ = query.WriteString("::")
-				_, _ = query.WriteString(usageLogInsertArgTypes[i])
-			}
-			argPos++
-		}
-		_, _ = query.WriteString(")")
-		args = append(args, prepared.args...)
-	}
-	_, _ = query.WriteString(`
-		),
-		inserted AS (
-			INSERT INTO usage_logs (
-				user_id,
-				api_key_id,
-				account_id,
-				request_id,
-				model,
-				requested_model,
-				upstream_model,
-				upstream_response_model,
-				upstream_model_mismatch,
-				group_id,
-				subscription_id,
-				input_tokens,
-				output_tokens,
-				cache_creation_tokens,
-				cache_read_tokens,
-				cache_creation_5m_tokens,
-				cache_creation_1h_tokens,
-				image_output_tokens,
-				image_output_cost,
-				image_input_tokens,
-				image_input_cost,
-				input_cost,
-				output_cost,
-				cache_creation_cost,
-				cache_read_cost,
-				total_cost,
-				actual_cost,
-				rate_multiplier,
-				account_rate_multiplier,
-				billing_type,
-				request_type,
-				stream,
-				openai_ws_mode,
-				duration_ms,
-				first_token_ms,
-				user_agent,
-				ip_address,
-				image_count,
-				image_size,
-				image_input_size,
-				image_output_size,
-				image_size_source,
-				image_size_breakdown,
-				video_count,
-				video_resolution,
-				video_duration_seconds,
-				service_tier,
-				reasoning_effort,
-				inbound_endpoint,
-				upstream_endpoint,
-				cache_ttl_overridden,
-				long_context_billing_applied,
-				channel_id,
-				model_mapping_chain,
-				billing_tier,
-				billing_mode,
-				account_stats_cost,
-				session_id,
-				created_at
-			)
-			SELECT
-				user_id,
-				api_key_id,
-				account_id,
-				request_id,
-				model,
-				requested_model,
-				upstream_model,
-				upstream_response_model,
-				upstream_model_mismatch,
-				group_id,
-				subscription_id,
-				input_tokens,
-				output_tokens,
-				cache_creation_tokens,
-				cache_read_tokens,
-				cache_creation_5m_tokens,
-				cache_creation_1h_tokens,
-				image_output_tokens,
-				image_output_cost,
-				image_input_tokens,
-				image_input_cost,
-				input_cost,
-				output_cost,
-				cache_creation_cost,
-				cache_read_cost,
-				total_cost,
-				actual_cost,
-				rate_multiplier,
-				account_rate_multiplier,
-				billing_type,
-				request_type,
-				stream,
-				openai_ws_mode,
-				duration_ms,
-				first_token_ms,
-				user_agent,
-				ip_address,
-				image_count,
-				image_size,
-				image_input_size,
-				image_output_size,
-				image_size_source,
-				image_size_breakdown,
-				video_count,
-				video_resolution,
-				video_duration_seconds,
-				service_tier,
-				reasoning_effort,
-				inbound_endpoint,
-				upstream_endpoint,
-				cache_ttl_overridden,
-				long_context_billing_applied,
-				channel_id,
-				model_mapping_chain,
-				billing_tier,
-				billing_mode,
-				account_stats_cost,
-				session_id,
-				created_at
-			FROM input
-			ON CONFLICT (request_id, api_key_id) DO NOTHING
-			RETURNING request_id, api_key_id, id, created_at
-		),
-		resolved AS (
-			SELECT
-				input.input_idx,
-				input.request_id,
-				input.api_key_id,
-				COALESCE(inserted.id, existing.id) AS id,
-				COALESCE(inserted.created_at, existing.created_at) AS created_at,
-				(inserted.id IS NOT NULL) AS inserted
-			FROM input
-			LEFT JOIN inserted
-				ON inserted.request_id = input.request_id
-				AND inserted.api_key_id = input.api_key_id
-			LEFT JOIN usage_logs existing
-				ON existing.request_id = input.request_id
-				AND existing.api_key_id = input.api_key_id
-		)
-		SELECT COALESCE(
-			json_agg(
-				json_build_object(
-					'request_id', resolved.request_id,
-					'api_key_id', resolved.api_key_id,
-					'id', resolved.id,
-					'created_at', resolved.created_at,
-					'inserted', resolved.inserted
-				)
-				ORDER BY resolved.input_idx
-			),
-			'[]'::json
-		)
-		FROM resolved
-	`)
-	return query.String(), args
-}
-
-func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (string, []any) {
-	var query strings.Builder
-	_, _ = query.WriteString(`
-		WITH input (
-			user_id,
-			api_key_id,
-			account_id,
-			request_id,
-			model,
-			requested_model,
-			upstream_model,
-			upstream_response_model,
-			upstream_model_mismatch,
-			group_id,
-			subscription_id,
-			input_tokens,
-			output_tokens,
-			cache_creation_tokens,
-			cache_read_tokens,
-			cache_creation_5m_tokens,
-			cache_creation_1h_tokens,
-			image_output_tokens,
-			image_output_cost,
-			image_input_tokens,
-			image_input_cost,
-			input_cost,
-			output_cost,
-			cache_creation_cost,
-			cache_read_cost,
-			total_cost,
-			actual_cost,
-			rate_multiplier,
-			account_rate_multiplier,
-			billing_type,
-			request_type,
-			stream,
-			openai_ws_mode,
-			duration_ms,
-			first_token_ms,
-			user_agent,
-			ip_address,
-			image_count,
-			image_size,
-			image_input_size,
-			image_output_size,
-			image_size_source,
-			image_size_breakdown,
-			video_count,
-			video_resolution,
-			video_duration_seconds,
-			service_tier,
-			reasoning_effort,
-			inbound_endpoint,
-			upstream_endpoint,
-			cache_ttl_overridden,
-			long_context_billing_applied,
-			channel_id,
-			model_mapping_chain,
-			billing_tier,
-			billing_mode,
-			account_stats_cost,
-			session_id,
-			created_at
-		) AS (VALUES `)
-
-	args := make([]any, 0, len(preparedList)*59)
-	argPos := 1
-	for idx, prepared := range preparedList {
-		if idx > 0 {
-			_, _ = query.WriteString(",")
-		}
-		_, _ = query.WriteString("(")
-		for i := 0; i < len(prepared.args); i++ {
-			if i > 0 {
-				_, _ = query.WriteString(",")
-			}
-			_, _ = query.WriteString("$")
-			_, _ = query.WriteString(strconv.Itoa(argPos))
-			if i < len(usageLogInsertArgTypes) {
-				_, _ = query.WriteString("::")
-				_, _ = query.WriteString(usageLogInsertArgTypes[i])
-			}
-			argPos++
-		}
-		_, _ = query.WriteString(")")
-		args = append(args, prepared.args...)
-	}
-
-	_, _ = query.WriteString(`
-		)
 		INSERT INTO usage_logs (
 			user_id,
 			api_key_id,
@@ -1079,8 +754,38 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			account_stats_cost,
 			session_id,
 			created_at
-		)
-		SELECT
+		) VALUES `)
+
+	args := make([]any, 0, len(keys)*59)
+	argPos := 1
+	for idx, key := range keys {
+		if idx > 0 {
+			_, _ = query.WriteString(",")
+		}
+		_, _ = query.WriteString("(")
+		prepared := preparedByKey[key]
+		for i := 0; i < len(prepared.args); i++ {
+			if i > 0 {
+				_, _ = query.WriteString(",")
+			}
+			_, _ = query.WriteString("$")
+			_, _ = query.WriteString(strconv.Itoa(argPos))
+			argPos++
+		}
+		_, _ = query.WriteString(")")
+		args = append(args, prepared.args...)
+	}
+	_, _ = query.WriteString(`
+		ON CONFLICT (request_id, api_key_id) DO NOTHING
+		RETURNING request_id, api_key_id, id, created_at
+	`)
+	return query.String(), args
+}
+
+func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (string, []any) {
+	var query strings.Builder
+	_, _ = query.WriteString(`
+		INSERT INTO usage_logs (
 			user_id,
 			api_key_id,
 			account_id,
@@ -1140,7 +845,28 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			account_stats_cost,
 			session_id,
 			created_at
-		FROM input
+		) VALUES `)
+
+	args := make([]any, 0, len(preparedList)*59)
+	argPos := 1
+	for idx, prepared := range preparedList {
+		if idx > 0 {
+			_, _ = query.WriteString(",")
+		}
+		_, _ = query.WriteString("(")
+		for i := 0; i < len(prepared.args); i++ {
+			if i > 0 {
+				_, _ = query.WriteString(",")
+			}
+			_, _ = query.WriteString("$")
+			_, _ = query.WriteString(strconv.Itoa(argPos))
+			argPos++
+		}
+		_, _ = query.WriteString(")")
+		args = append(args, prepared.args...)
+	}
+
+	_, _ = query.WriteString(`
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`)
 
@@ -1275,6 +1001,7 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 		requestID:      requestID,
 		rateMultiplier: rateMultiplier,
 		requestType:    requestType,
+		groupID:        log.GroupID,
 		args: []any{
 			log.UserID,
 			log.APIKeyID,

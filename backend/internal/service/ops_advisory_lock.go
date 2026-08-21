@@ -3,9 +3,8 @@ package service
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"hash/fnv"
-	"time"
+	"sync"
 )
 
 func hashAdvisoryLockID(key string) int64 {
@@ -14,39 +13,46 @@ func hashAdvisoryLockID(key string) int64 {
 	return int64(h.Sum64())
 }
 
+// SQLite-only 本地部署为单进程，原 PG advisory lock 用进程内互斥锁替代：
+// 相同 lockID 的锁全局唯一，TryLock 语义对应 pg_try_advisory_lock。
+// db 参数保留仅为兼容既有调用签名。
+var advisoryLockRegistry sync.Map // map[int64]*sync.Mutex
+
+func advisoryLockMutex(lockID int64) *sync.Mutex {
+	mu, _ := advisoryLockRegistry.LoadOrStore(lockID, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
 func tryAcquireDBAdvisoryLock(ctx context.Context, db *sql.DB, lockID int64) (func(), bool) {
 	release, acquired, _ := tryAcquireDBAdvisoryLockWithError(ctx, db, lockID)
 	return release, acquired
+}
+
+// tryAcquireProcessAdvisoryLock 与 tryAcquireDBAdvisoryLock 等价但不需要 db 句柄，
+// 供没有 *sql.DB 字段的后台任务（如 alert evaluator / scheduled report）使用。
+func tryAcquireProcessAdvisoryLock(lockID int64) (func(), bool) {
+	mu := advisoryLockMutex(lockID)
+	if !mu.TryLock() {
+		return nil, false
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(mu.Unlock)
+	}
+	return release, true
 }
 
 func tryAcquireDBAdvisoryLockWithError(ctx context.Context, db *sql.DB, lockID int64) (func(), bool, error) {
 	if db == nil {
 		return nil, false, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("open advisory-lock connection: %w", err)
-	}
-
-	acquired := false
-	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", lockID).Scan(&acquired); err != nil {
-		_ = conn.Close()
-		return nil, false, fmt.Errorf("query advisory lock: %w", err)
-	}
-	if !acquired {
-		_ = conn.Close()
+	mu := advisoryLockMutex(lockID)
+	if !mu.TryLock() {
 		return nil, false, nil
 	}
-
+	var once sync.Once
 	release := func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", lockID)
-		_ = conn.Close()
+		once.Do(mu.Unlock)
 	}
 	return release, true, nil
 }

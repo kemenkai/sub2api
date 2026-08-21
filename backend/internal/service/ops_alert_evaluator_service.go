@@ -11,8 +11,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -20,16 +18,8 @@ const (
 
 	opsAlertEvaluatorTimeout         = 45 * time.Second
 	opsAlertEvaluatorLeaderLockKey   = "ops:alert:evaluator:leader"
-	opsAlertEvaluatorLeaderLockTTL   = 90 * time.Second
 	opsAlertEvaluatorSkipLogInterval = 1 * time.Minute
 )
-
-var opsAlertEvaluatorReleaseScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
 
 type OpsAlertEvaluatorService struct {
 	opsService   *OpsService
@@ -37,9 +27,7 @@ type OpsAlertEvaluatorService struct {
 	emailService *EmailService
 	proxyRepo    ProxyRepository
 
-	redisClient *redis.Client
-	cfg         *config.Config
-	instanceID  string
+	cfg *config.Config
 
 	stopCh    chan struct{}
 	startOnce sync.Once
@@ -53,8 +41,6 @@ type OpsAlertEvaluatorService struct {
 
 	skipLogMu sync.Mutex
 	skipLogAt time.Time
-
-	warnNoRedisOnce sync.Once
 }
 
 type opsAlertRuleState struct {
@@ -66,7 +52,6 @@ func NewOpsAlertEvaluatorService(
 	opsService *OpsService,
 	opsRepo OpsRepository,
 	emailService *EmailService,
-	redisClient *redis.Client,
 	cfg *config.Config,
 	proxyRepo ProxyRepository,
 ) *OpsAlertEvaluatorService {
@@ -75,9 +60,7 @@ func NewOpsAlertEvaluatorService(
 		opsRepo:      opsRepo,
 		emailService: emailService,
 		proxyRepo:    proxyRepo,
-		redisClient:  redisClient,
 		cfg:          cfg,
-		instanceID:   uuid.NewString(),
 		ruleStates:   map[int64]*opsAlertRuleState{},
 		emailLimiter: newSlidingWindowLimiter(0, time.Hour),
 	}
@@ -903,43 +886,22 @@ func isOpsAlertSilenced(now time.Time, rule *OpsAlertRule, event *OpsAlertEvent,
 	return false
 }
 
+// tryAcquireLeaderLock 单进程部署下退化为进程内互斥锁（ops_advisory_lock.go），
+// 替代原 Redis SETNX + Lua 释放脚本。lock.Enabled=false 时照旧不加锁直接运行。
 func (s *OpsAlertEvaluatorService) tryAcquireLeaderLock(ctx context.Context, lock OpsDistributedLockSettings) (func(), bool) {
 	if !lock.Enabled {
-		return nil, true
-	}
-	if s.redisClient == nil {
-		s.warnNoRedisOnce.Do(func() {
-			logger.LegacyPrintf("service.ops_alert_evaluator", "[OpsAlertEvaluator] redis not configured; running without distributed lock")
-		})
 		return nil, true
 	}
 	key := strings.TrimSpace(lock.Key)
 	if key == "" {
 		key = opsAlertEvaluatorLeaderLockKey
 	}
-	ttl := time.Duration(lock.TTLSeconds) * time.Second
-	if ttl <= 0 {
-		ttl = opsAlertEvaluatorLeaderLockTTL
-	}
-
-	ok, err := s.redisClient.SetNX(ctx, key, s.instanceID, ttl).Result()
-	if err != nil {
-		// Prefer fail-closed to avoid duplicate evaluators stampeding the DB when Redis is flaky.
-		// Single-node deployments can disable the distributed lock via runtime settings.
-		s.warnNoRedisOnce.Do(func() {
-			logger.LegacyPrintf("service.ops_alert_evaluator", "[OpsAlertEvaluator] leader lock SetNX failed; skipping this cycle: %v", err)
-		})
-		return nil, false
-	}
+	release, ok := tryAcquireProcessAdvisoryLock(hashAdvisoryLockID(key))
 	if !ok {
 		s.maybeLogSkip(key)
 		return nil, false
 	}
-	return func() {
-		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer releaseCancel()
-		_, _ = opsAlertEvaluatorReleaseScript.Run(releaseCtx, s.redisClient, []string{key}, s.instanceID).Result()
-	}, true
+	return release, true
 }
 
 func (s *OpsAlertEvaluatorService) maybeLogSkip(key string) {

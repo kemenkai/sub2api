@@ -5,116 +5,72 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
-	defaultBatchImageReadyKey       = "batch_image:queue:ready"
-	defaultBatchImageDelayedKey     = "batch_image:queue:delayed"
-	defaultBatchImageActiveKey      = "batch_image:queue:active"
 	defaultBatchImageInflightPrefix = "batch_image:queue:inflight:"
 	defaultBatchImageLockPrefix     = "batch_image:queue:lock:"
 	defaultBatchImageInflightTTL    = 7 * 24 * time.Hour
 	defaultBatchImageJobLockTTL     = 5 * time.Minute
 
-	// batchImageReservePollInterval 是原子 Reserve 脚本空轮询的间隔。
-	// 用轮询替代 BRPop 是为了保证 "弹出 + 写 active" 的原子性。
+	// batchImageReservePollInterval 是 Reserve 空轮询的间隔。
 	batchImageReservePollInterval = time.Second
 )
 
-var batchImageMoveDueDelayedScript = redis.NewScript(`
-local jobs = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, ARGV[2])
-for _, job in ipairs(jobs) do
-  redis.call("ZREM", KEYS[1], job)
-  redis.call("LPUSH", KEYS[2], job)
-end
-return #jobs
-`)
-
-var batchImageRecoverStaleActiveScript = redis.NewScript(`
-local jobs = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, ARGV[2])
-for _, job in ipairs(jobs) do
-  redis.call("ZREM", KEYS[1], job)
-  redis.call("LPUSH", KEYS[2], job)
-end
-return #jobs
-`)
-
-var batchImageReleaseLockScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
-var batchImageRefreshLockScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("PEXPIRE", KEYS[1], ARGV[2])
-end
-return 0
-`)
-
-// batchImageReserveScript 原子地从 ready 弹出并写入 active zset。
-// BRPop + ZAdd 两步方案在两步之间进程崩溃时 job 会脱离所有队列结构，
-// 且 inflight 去重键（默认 7 天）会挡住所有重新入队。
-var batchImageReserveScript = redis.NewScript(`
-local job = redis.call("RPOP", KEYS[1])
-if not job then
-  return nil
-end
-redis.call("ZADD", KEYS[2], ARGV[1], job)
-return job
-`)
-
-// batchImageEnqueueScript 原子地设置 inflight 去重键并推入 ready。
-// SetNX + LPush 两步方案在两步之间进程崩溃时，inflight 键（默认 7 天）
-// 会挡住所有后续入队，而 job 从未进入 ready。
-var batchImageEnqueueScript = redis.NewScript(`
-if redis.call("SET", KEYS[1], ARGV[1], "NX", "PX", ARGV[2]) then
-  redis.call("LPUSH", KEYS[2], ARGV[1])
-  return 1
-end
-return 0
-`)
-
+// batchImageQueue 进程内批图任务队列（替代原 Redis LIST/ZSET 实现）。
+//
+// 单进程语义映射：
+//   - ready list   -> []string（原 LPUSH+RPOP 即 FIFO：append 入队、pop 队首）；
+//   - delayed zset -> map[batchID]dueUnixMs；
+//   - active zset  -> map[batchID]lastActiveUnixMs；
+//   - inflight 去重键 -> memoryStore SetNX（保留 TTL，防止 Ack 丢失时永久挡住重投）；
+//   - job 锁       -> map[key]{token, expireAt}，token 比对实现 compare-and-delete/refresh。
+//
+// 所有复合操作在 q.mu 下原子完成；进程崩溃时整个队列状态随之消失，
+// 原方案针对「两步之间崩溃」设计的 Lua 原子性在内存态下自然成立。
 type batchImageQueue struct {
-	rdb            *redis.Client
-	readyKey       string
-	delayedKey     string
-	activeKey      string
+	store *memoryStore
+
+	mu      sync.Mutex
+	ready   []string
+	delayed map[string]int64
+	active  map[string]int64
+	locks   map[string]*batchImageJobLockEntry
+
 	inflightPrefix string
-	lockPrefix     string
 	inflightTTL    time.Duration
 	lockTTL        time.Duration
 }
 
-func NewBatchImageQueue(rdb *redis.Client, cfg *config.Config) service.BatchImageQueue {
-	return newBatchImageQueueWithOptions(rdb, batchImageQueueOptionsFromConfig(cfg))
+type batchImageJobLockEntry struct {
+	token    string
+	expireAt time.Time
+}
+
+func NewBatchImageQueue(store *memoryStore, cfg *config.Config) service.BatchImageQueue {
+	return newBatchImageQueueWithOptions(store, batchImageQueueOptionsFromConfig(cfg))
 }
 
 type batchImageQueueOptions struct {
-	ReadyKey       string
-	DelayedKey     string
-	ActiveKey      string
 	InflightPrefix string
-	LockPrefix     string
 	InflightTTL    time.Duration
 	LockTTL        time.Duration
 }
 
-func newBatchImageQueueWithOptions(rdb *redis.Client, opts batchImageQueueOptions) *batchImageQueue {
+func newBatchImageQueueWithOptions(store *memoryStore, opts batchImageQueueOptions) *batchImageQueue {
 	opts = normalizeBatchImageQueueOptions(opts)
 	return &batchImageQueue{
-		rdb:            rdb,
-		readyKey:       opts.ReadyKey,
-		delayedKey:     opts.DelayedKey,
-		activeKey:      opts.ActiveKey,
+		store:          store,
+		delayed:        make(map[string]int64),
+		active:         make(map[string]int64),
+		locks:          make(map[string]*batchImageJobLockEntry),
 		inflightPrefix: opts.InflightPrefix,
-		lockPrefix:     opts.LockPrefix,
 		inflightTTL:    opts.InflightTTL,
 		lockTTL:        opts.LockTTL,
 	}
@@ -125,31 +81,15 @@ func batchImageQueueOptionsFromConfig(cfg *config.Config) batchImageQueueOptions
 		return batchImageQueueOptions{}
 	}
 	return batchImageQueueOptions{
-		ReadyKey:       cfg.BatchImage.QueueReadyKey,
-		DelayedKey:     cfg.BatchImage.QueueDelayedKey,
-		ActiveKey:      cfg.BatchImage.QueueActiveKey,
 		InflightPrefix: cfg.BatchImage.InflightKeyPrefix,
-		LockPrefix:     cfg.BatchImage.LockKeyPrefix,
 		InflightTTL:    time.Duration(cfg.BatchImage.InflightTTLSeconds) * time.Second,
 		LockTTL:        time.Duration(cfg.BatchImage.JobLockTTLSeconds) * time.Second,
 	}
 }
 
 func normalizeBatchImageQueueOptions(opts batchImageQueueOptions) batchImageQueueOptions {
-	if opts.ReadyKey == "" {
-		opts.ReadyKey = defaultBatchImageReadyKey
-	}
-	if opts.DelayedKey == "" {
-		opts.DelayedKey = defaultBatchImageDelayedKey
-	}
-	if opts.ActiveKey == "" {
-		opts.ActiveKey = defaultBatchImageActiveKey
-	}
 	if opts.InflightPrefix == "" {
 		opts.InflightPrefix = defaultBatchImageInflightPrefix
-	}
-	if opts.LockPrefix == "" {
-		opts.LockPrefix = defaultBatchImageLockPrefix
 	}
 	if opts.InflightTTL <= 0 {
 		opts.InflightTTL = defaultBatchImageInflightTTL
@@ -160,28 +100,25 @@ func normalizeBatchImageQueueOptions(opts batchImageQueueOptions) batchImageQueu
 	return opts
 }
 
-func (q *batchImageQueue) Enqueue(ctx context.Context, batchID string) error {
+// Enqueue 入队；inflight 去重键已存在时返回 ErrBatchImageAlreadyQueued。
+func (q *batchImageQueue) Enqueue(_ context.Context, batchID string) error {
 	if !service.IsValidBatchImageID(batchID) {
 		return service.ErrInvalidBatchImageQueuePayload
 	}
 
-	applied, err := batchImageEnqueueScript.Run(ctx, q.rdb,
-		[]string{q.inflightKey(batchID), q.readyKey},
-		batchID, q.inflightTTL.Milliseconds(),
-	).Int()
-	if err != nil {
-		return err
-	}
-	if applied == 0 {
+	if !q.store.SetNX(q.inflightKey(batchID), batchID, q.inflightTTL) {
 		return service.ErrBatchImageAlreadyQueued
 	}
+	q.mu.Lock()
+	q.ready = append(q.ready, batchID)
+	q.mu.Unlock()
 	return nil
 }
 
 func (q *batchImageQueue) Reserve(ctx context.Context, blockTimeout time.Duration) (service.ReservedBatchImageJob, error) {
 	deadline := time.Now().Add(blockTimeout)
 	for {
-		batchID, err := q.reserveOnce(ctx)
+		batchID, err := q.reserveOnce()
 		if err == nil {
 			return service.ReservedBatchImageJob{BatchID: batchID}, nil
 		}
@@ -206,77 +143,82 @@ func (q *batchImageQueue) Reserve(ctx context.Context, blockTimeout time.Duratio
 	}
 }
 
-func (q *batchImageQueue) reserveOnce(ctx context.Context) (string, error) {
-	raw, err := batchImageReserveScript.Run(ctx, q.rdb, []string{q.readyKey, q.activeKey}, time.Now().UnixMilli()).Result()
-	if errors.Is(err, redis.Nil) {
+// reserveOnce 原子地从 ready 弹出并写入 active（持有 q.mu，等价原 RPOP+ZADD Lua）。
+func (q *batchImageQueue) reserveOnce() (string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.ready) == 0 {
 		return "", service.ErrBatchImageQueueEmpty
 	}
-	if err != nil {
-		return "", err
-	}
-	batchID, ok := raw.(string)
-	if !ok || !service.IsValidBatchImageID(batchID) {
-		// 非法 payload 已被脚本写入 active，必须移除，否则 stale 恢复会把它
-		// 无限重投回 ready。
-		if ok && batchID != "" {
-			_ = q.rdb.ZRem(ctx, q.activeKey, batchID).Err()
-		}
+	batchID := q.ready[0]
+	q.ready = q.ready[1:]
+	if !service.IsValidBatchImageID(batchID) {
+		// 非法 payload 直接丢弃，不写入 active，避免 stale 恢复无限重投。
 		return "", service.ErrInvalidBatchImageQueuePayload
 	}
+	q.active[batchID] = time.Now().UnixMilli()
 	return batchID, nil
 }
 
-func (q *batchImageQueue) RequeueAfter(ctx context.Context, batchID string, delay time.Duration) error {
+func (q *batchImageQueue) RequeueAfter(_ context.Context, batchID string, delay time.Duration) error {
 	if !service.IsValidBatchImageID(batchID) {
 		return service.ErrInvalidBatchImageQueuePayload
 	}
-	pipe := q.rdb.TxPipeline()
-	pipe.ZRem(ctx, q.activeKey, batchID)
-	pipe.ZRem(ctx, q.delayedKey, batchID)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.active, batchID)
+	delete(q.delayed, batchID)
 	if delay <= 0 {
-		pipe.LPush(ctx, q.readyKey, batchID)
+		q.ready = append(q.ready, batchID)
 	} else {
-		pipe.ZAdd(ctx, q.delayedKey, redis.Z{
-			Score:  float64(time.Now().Add(delay).UnixMilli()),
-			Member: batchID,
-		})
+		q.delayed[batchID] = time.Now().Add(delay).UnixMilli()
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	return nil
 }
 
-func (q *batchImageQueue) Ack(ctx context.Context, batchID string) error {
+func (q *batchImageQueue) Ack(_ context.Context, batchID string) error {
 	if !service.IsValidBatchImageID(batchID) {
 		return service.ErrInvalidBatchImageQueuePayload
 	}
-	pipe := q.rdb.TxPipeline()
-	pipe.ZRem(ctx, q.activeKey, batchID)
-	pipe.ZRem(ctx, q.delayedKey, batchID)
-	pipe.Del(ctx, q.inflightKey(batchID))
-	_, err := pipe.Exec(ctx)
-	return err
+	q.mu.Lock()
+	delete(q.active, batchID)
+	delete(q.delayed, batchID)
+	q.mu.Unlock()
+	q.store.Delete(q.inflightKey(batchID))
+	return nil
 }
 
-func (q *batchImageQueue) Heartbeat(ctx context.Context, batchID string) error {
+func (q *batchImageQueue) Heartbeat(_ context.Context, batchID string) error {
 	if !service.IsValidBatchImageID(batchID) {
 		return service.ErrInvalidBatchImageQueuePayload
 	}
-	// XX：只刷新已存在的 active 成员。无条件 ZAdd 会在 Ack/Requeue 之后的
-	// 竞态心跳里把幽灵成员塞回 active zset。
-	return q.rdb.ZAddXX(ctx, q.activeKey, redis.Z{
-		Score:  float64(time.Now().UnixMilli()),
-		Member: batchID,
-	}).Err()
+	// 只刷新已存在的 active 成员（原 ZAddXX 语义）：Ack/Requeue 之后的
+	// 竞态心跳不得把幽灵成员塞回 active。
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, ok := q.active[batchID]; ok {
+		q.active[batchID] = time.Now().UnixMilli()
+	}
+	return nil
 }
 
-func (q *batchImageQueue) MoveDueDelayedToReady(ctx context.Context, limit int) (int, error) {
+func (q *batchImageQueue) MoveDueDelayedToReady(_ context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	return batchImageMoveDueDelayedScript.Run(ctx, q.rdb, []string{q.delayedKey, q.readyKey}, time.Now().UnixMilli(), limit).Int()
+	nowMs := time.Now().UnixMilli()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	due := collectDue(q.delayed, nowMs, limit)
+	for _, id := range due {
+		delete(q.delayed, id)
+		q.ready = append(q.ready, id)
+	}
+	return len(due), nil
 }
 
-func (q *batchImageQueue) RecoverStaleActive(ctx context.Context, staleAfter time.Duration, limit int) (int, error) {
+func (q *batchImageQueue) RecoverStaleActive(_ context.Context, staleAfter time.Duration, limit int) (int, error) {
 	if staleAfter <= 0 {
 		return 0, service.ErrInvalidBatchImageQueuePayload
 	}
@@ -284,10 +226,42 @@ func (q *batchImageQueue) RecoverStaleActive(ctx context.Context, staleAfter tim
 		limit = 100
 	}
 	cutoff := time.Now().Add(-staleAfter).UnixMilli()
-	return batchImageRecoverStaleActiveScript.Run(ctx, q.rdb, []string{q.activeKey, q.readyKey}, cutoff, limit).Int()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	stale := collectDue(q.active, cutoff, limit)
+	for _, id := range stale {
+		delete(q.active, id)
+		q.ready = append(q.ready, id)
+	}
+	return len(stale), nil
 }
 
-func (q *batchImageQueue) TryAcquireJobLock(ctx context.Context, batchID string, ttl time.Duration) (service.BatchImageJobLock, bool, error) {
+// collectDue 返回 score <= cutoff 的 member（按 score 升序，至多 limit 个），
+// 与原 ZRANGEBYSCORE ... LIMIT 0 limit 语义一致。
+func collectDue(m map[string]int64, cutoff int64, limit int) []string {
+	type entry struct {
+		id    string
+		score int64
+	}
+	entries := make([]entry, 0, len(m))
+	for id, score := range m {
+		if score <= cutoff {
+			entries = append(entries, entry{id: id, score: score})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].score < entries[j].score })
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.id
+	}
+	return ids
+}
+
+func (q *batchImageQueue) TryAcquireJobLock(_ context.Context, batchID string, ttl time.Duration) (service.BatchImageJobLock, bool, error) {
 	if !service.IsValidBatchImageID(batchID) {
 		return nil, false, service.ErrInvalidBatchImageQueuePayload
 	}
@@ -299,14 +273,14 @@ func (q *batchImageQueue) TryAcquireJobLock(ctx context.Context, batchID string,
 		return nil, false, err
 	}
 	key := q.lockKey(batchID)
-	ok, err := q.rdb.SetNX(ctx, key, token, ttl).Result()
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if cur, ok := q.locks[key]; ok && time.Now().Before(cur.expireAt) {
 		return nil, false, nil
 	}
-	return &batchImageRedisJobLock{rdb: q.rdb, key: key, token: token}, true, nil
+	q.locks[key] = &batchImageJobLockEntry{token: token, expireAt: time.Now().Add(ttl)}
+	return &batchImageJobLock{queue: q, key: key, token: token}, true, nil
 }
 
 func (q *batchImageQueue) inflightKey(batchID string) string {
@@ -314,34 +288,45 @@ func (q *batchImageQueue) inflightKey(batchID string) string {
 }
 
 func (q *batchImageQueue) lockKey(batchID string) string {
-	return q.lockPrefix + batchID
+	return defaultBatchImageLockPrefix + batchID
 }
 
-type batchImageRedisJobLock struct {
-	rdb   *redis.Client
+type batchImageJobLock struct {
+	queue *batchImageQueue
 	key   string
 	token string
 }
 
-func (l *batchImageRedisJobLock) Release(ctx context.Context) error {
-	if l == nil || l.rdb == nil || l.key == "" || l.token == "" {
+// Release 仅在仍持有锁（token 匹配）时删除，等价原 compare-and-delete Lua。
+func (l *batchImageJobLock) Release(_ context.Context) error {
+	if l == nil || l.queue == nil || l.key == "" || l.token == "" {
 		return nil
 	}
-	return batchImageReleaseLockScript.Run(ctx, l.rdb, []string{l.key}, l.token).Err()
+	l.queue.mu.Lock()
+	defer l.queue.mu.Unlock()
+	if cur, ok := l.queue.locks[l.key]; ok && cur.token == l.token {
+		delete(l.queue.locks, l.key)
+	}
+	return nil
 }
 
 // Refresh 在仍持有锁（token 匹配）时续期 TTL，供长处理任务的心跳调用。
-func (l *batchImageRedisJobLock) Refresh(ctx context.Context, ttl time.Duration) error {
-	if l == nil || l.rdb == nil || l.key == "" || l.token == "" {
+func (l *batchImageJobLock) Refresh(_ context.Context, ttl time.Duration) error {
+	if l == nil || l.queue == nil || l.key == "" || l.token == "" {
 		return nil
 	}
 	if ttl <= 0 {
 		ttl = defaultBatchImageJobLockTTL
 	}
-	return batchImageRefreshLockScript.Run(ctx, l.rdb, []string{l.key}, l.token, ttl.Milliseconds()).Err()
+	l.queue.mu.Lock()
+	defer l.queue.mu.Unlock()
+	if cur, ok := l.queue.locks[l.key]; ok && cur.token == l.token {
+		cur.expireAt = time.Now().Add(ttl)
+	}
+	return nil
 }
 
-var _ service.BatchImageJobLockRefresher = (*batchImageRedisJobLock)(nil)
+var _ service.BatchImageJobLockRefresher = (*batchImageJobLock)(nil)
 
 func newBatchImageLockToken() (string, error) {
 	var b [16]byte

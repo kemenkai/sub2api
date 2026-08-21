@@ -533,6 +533,26 @@ func (_u *BatchImageJobUpdate) AddRetryCount(v int) *BatchImageJobUpdate {
 	return _u
 }
 
+// SetSessionID sets the "session_id" field.
+func (_u *BatchImageJobUpdate) SetSessionID(v string) *BatchImageJobUpdate {
+	_u.mutation.SetSessionID(v)
+	return _u
+}
+
+// SetNillableSessionID sets the "session_id" field if the given value is not nil.
+func (_u *BatchImageJobUpdate) SetNillableSessionID(v *string) *BatchImageJobUpdate {
+	if v != nil {
+		_u.SetSessionID(*v)
+	}
+	return _u
+}
+
+// ClearSessionID clears the value of the "session_id" field.
+func (_u *BatchImageJobUpdate) ClearSessionID() *BatchImageJobUpdate {
+	_u.mutation.ClearSessionID()
+	return _u
+}
+
 // SetVersion sets the "version" field.
 func (_u *BatchImageJobUpdate) SetVersion(v int) *BatchImageJobUpdate {
 	_u.mutation.ResetVersion()
@@ -893,6 +913,11 @@ func (_u *BatchImageJobUpdate) check() error {
 			return &ValidationError{Name: "manifest_hash", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.manifest_hash": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.SessionID(); ok {
+		if err := batchimagejob.SessionIDValidator(v); err != nil {
+			return &ValidationError{Name: "session_id", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.session_id": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.LastErrorCode(); ok {
 		if err := batchimagejob.LastErrorCodeValidator(v); err != nil {
 			return &ValidationError{Name: "last_error_code", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.last_error_code": %w`, err)}
@@ -1059,6 +1084,12 @@ func (_u *BatchImageJobUpdate) sqlSave(ctx context.Context) (_node int, err erro
 	}
 	if value, ok := _u.mutation.AddedRetryCount(); ok {
 		_spec.AddField(batchimagejob.FieldRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.SessionID(); ok {
+		_spec.SetField(batchimagejob.FieldSessionID, field.TypeString, value)
+	}
+	if _u.mutation.SessionIDCleared() {
+		_spec.ClearField(batchimagejob.FieldSessionID, field.TypeString)
 	}
 	if value, ok := _u.mutation.Version(); ok {
 		_spec.SetField(batchimagejob.FieldVersion, field.TypeInt, value)
@@ -1660,6 +1691,26 @@ func (_u *BatchImageJobUpdateOne) AddRetryCount(v int) *BatchImageJobUpdateOne {
 	return _u
 }
 
+// SetSessionID sets the "session_id" field.
+func (_u *BatchImageJobUpdateOne) SetSessionID(v string) *BatchImageJobUpdateOne {
+	_u.mutation.SetSessionID(v)
+	return _u
+}
+
+// SetNillableSessionID sets the "session_id" field if the given value is not nil.
+func (_u *BatchImageJobUpdateOne) SetNillableSessionID(v *string) *BatchImageJobUpdateOne {
+	if v != nil {
+		_u.SetSessionID(*v)
+	}
+	return _u
+}
+
+// ClearSessionID clears the value of the "session_id" field.
+func (_u *BatchImageJobUpdateOne) ClearSessionID() *BatchImageJobUpdateOne {
+	_u.mutation.ClearSessionID()
+	return _u
+}
+
 // SetVersion sets the "version" field.
 func (_u *BatchImageJobUpdateOne) SetVersion(v int) *BatchImageJobUpdateOne {
 	_u.mutation.ResetVersion()
@@ -2033,6 +2084,11 @@ func (_u *BatchImageJobUpdateOne) check() error {
 			return &ValidationError{Name: "manifest_hash", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.manifest_hash": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.SessionID(); ok {
+		if err := batchimagejob.SessionIDValidator(v); err != nil {
+			return &ValidationError{Name: "session_id", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.session_id": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.LastErrorCode(); ok {
 		if err := batchimagejob.LastErrorCodeValidator(v); err != nil {
 			return &ValidationError{Name: "last_error_code", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.last_error_code": %w`, err)}
@@ -2216,6 +2272,12 @@ func (_u *BatchImageJobUpdateOne) sqlSave(ctx context.Context) (_node *BatchImag
 	}
 	if value, ok := _u.mutation.AddedRetryCount(); ok {
 		_spec.AddField(batchimagejob.FieldRetryCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.SessionID(); ok {
+		_spec.SetField(batchimagejob.FieldSessionID, field.TypeString, value)
+	}
+	if _u.mutation.SessionIDCleared() {
+		_spec.ClearField(batchimagejob.FieldSessionID, field.TypeString)
 	}
 	if value, ok := _u.mutation.Version(); ok {
 		_spec.SetField(batchimagejob.FieldVersion, field.TypeInt, value)

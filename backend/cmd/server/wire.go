@@ -21,7 +21,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/google/wire"
-	"github.com/redis/go-redis/v9"
 )
 
 type Application struct {
@@ -74,7 +73,6 @@ func provideServiceBuildInfo(buildInfo handler.BuildInfo) service.BuildInfo {
 
 func provideCleanup(
 	entClient *ent.Client,
-	rdb *redis.Client,
 	opsMetricsCollector *service.OpsMetricsCollector,
 	opsAggregation *service.OpsAggregationService,
 	opsAlertEvaluator *service.OpsAlertEvaluatorService,
@@ -127,7 +125,7 @@ func provideCleanup(
 			fn   func() error
 		}
 
-		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
+		// 应用层清理步骤可并行执行，基础设施资源（Ent/SQLite）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
 			{"OpsIngressRejectAggregator", func() error {
 				if opsIngressReject != nil {
@@ -360,12 +358,6 @@ func provideCleanup(
 		}
 
 		infraSteps := []cleanupStep{
-			{"Redis", func() error {
-				if rdb == nil {
-					return nil
-				}
-				return rdb.Close()
-			}},
 			{"Ent", func() error {
 				if entClient == nil {
 					return nil

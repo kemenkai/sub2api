@@ -16,8 +16,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
 )
@@ -30,7 +28,6 @@ const (
 	opsMetricsCollectorTimeout = 10 * time.Second
 
 	opsMetricsCollectorLeaderLockKey = "ops:metrics:collector:leader"
-	opsMetricsCollectorLeaderLockTTL = 90 * time.Second
 
 	opsMetricsCollectorHeartbeatTimeout = 2 * time.Second
 
@@ -51,9 +48,7 @@ type OpsMetricsCollector struct {
 	accountRepo        AccountRepository
 	concurrencyService *ConcurrencyService
 
-	db          *sql.DB
-	redisClient *redis.Client
-	instanceID  string
+	db *sql.DB
 
 	lastCgroupCPUUsageNanos uint64
 	lastCgroupCPUSampleAt   time.Time
@@ -72,7 +67,6 @@ func NewOpsMetricsCollector(
 	accountRepo AccountRepository,
 	concurrencyService *ConcurrencyService,
 	db *sql.DB,
-	redisClient *redis.Client,
 	cfg *config.Config,
 ) *OpsMetricsCollector {
 	return &OpsMetricsCollector{
@@ -82,8 +76,6 @@ func NewOpsMetricsCollector(
 		accountRepo:        accountRepo,
 		concurrencyService: concurrencyService,
 		db:                 db,
-		redisClient:        redisClient,
-		instanceID:         uuid.NewString(),
 	}
 }
 
@@ -270,9 +262,7 @@ func (c *OpsMetricsCollector) collectAndPersist(ctx context.Context) error {
 	}
 
 	dbOK := c.checkDB(ctx)
-	redisOK := c.checkRedis(ctx)
 	active, idle := c.dbPoolStats()
-	redisTotal, redisIdle, redisStatsOK := c.redisPoolStats()
 
 	successCount, tokenConsumed, err := c.queryUsageCounts(ctx, windowStart, windowEnd)
 	if err != nil {
@@ -342,21 +332,10 @@ func (c *OpsMetricsCollector) collectAndPersist(ctx context.Context) error {
 		MemoryTotalMB:      sys.memoryTotalMB,
 		MemoryUsagePercent: sys.memoryUsagePercent,
 
-		DBOK:    boolPtr(dbOK),
-		RedisOK: boolPtr(redisOK),
-
-		RedisConnTotal: func() *int {
-			if !redisStatsOK {
-				return nil
-			}
-			return intPtr(redisTotal)
-		}(),
-		RedisConnIdle: func() *int {
-			if !redisStatsOK {
-				return nil
-			}
-			return intPtr(redisIdle)
-		}(),
+		DBOK: boolPtr(dbOK),
+		// RedisOK / RedisConnTotal / RedisConnIdle 保留为 nil：
+		// 单进程无 Redis 部署下没有可探针的对象，nil 表示"不适用"，
+		// 健康评分（ops_health_score.go）对 nil 不做扣分。
 
 		DBConnActive:          intPtr(active),
 		DBConnIdle:            intPtr(idle),
@@ -461,19 +440,38 @@ WHERE created_at >= $1 AND created_at < $2`
 	return successCount, tokenConsumed, nil
 }
 
+// opsCollectorPercentileQuery 生成 percentile_cont 的 SQLite 模拟查询（无分组场景）。
+// 语义与 PG percentile_cont 一致：排序后取 0 基位置 p*(n-1) 并线性插值；空集返回 NULL。
+func opsCollectorPercentileQuery(column string) string {
+	pct := func(p float64) string {
+		pos := fmt.Sprintf("%g*(n-1)", p)
+		return "MAX(CASE WHEN rn = CAST(" + pos + " AS INTEGER)+1 THEN v END)" +
+			" + (MAX(CASE WHEN rn = MIN(CAST(" + pos + " AS INTEGER)+2, n) THEN v END)" +
+			" - MAX(CASE WHEN rn = CAST(" + pos + " AS INTEGER)+1 THEN v END))" +
+			" * (" + pos + " - CAST(" + pos + " AS INTEGER))"
+	}
+	return `
+WITH ranked AS (
+  SELECT ` + column + ` AS v,
+         ROW_NUMBER() OVER (ORDER BY ` + column + `) AS rn,
+         COUNT(*) OVER () AS n
+  FROM usage_logs
+  WHERE created_at >= $1 AND created_at < $2
+    AND ` + column + ` IS NOT NULL
+)
+SELECT
+  ` + pct(0.50) + ` AS p50,
+  ` + pct(0.90) + ` AS p90,
+  ` + pct(0.95) + ` AS p95,
+  ` + pct(0.99) + ` AS p99,
+  AVG(v) AS avg_ms,
+  MAX(v) AS max_ms
+FROM ranked`
+}
+
 func (c *OpsMetricsCollector) queryUsageLatency(ctx context.Context, start, end time.Time) (duration opsCollectedPercentiles, ttft opsCollectedPercentiles, err error) {
 	{
-		q := `
-SELECT
-  percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) AS p50,
-  percentile_cont(0.90) WITHIN GROUP (ORDER BY duration_ms) AS p90,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95,
-  percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) AS p99,
-  AVG(duration_ms) AS avg_ms,
-  MAX(duration_ms) AS max_ms
-FROM usage_logs
-WHERE created_at >= $1 AND created_at < $2
-  AND duration_ms IS NOT NULL`
+		q := opsCollectorPercentileQuery("duration_ms")
 
 		var p50, p90, p95, p99 sql.NullFloat64
 		var avg sql.NullFloat64
@@ -496,17 +494,7 @@ WHERE created_at >= $1 AND created_at < $2
 	}
 
 	{
-		q := `
-SELECT
-  percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) AS p50,
-  percentile_cont(0.90) WITHIN GROUP (ORDER BY first_token_ms) AS p90,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) AS p95,
-  percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) AS p99,
-  AVG(first_token_ms) AS avg_ms,
-  MAX(first_token_ms) AS max_ms
-FROM usage_logs
-WHERE created_at >= $1 AND created_at < $2
-  AND first_token_ms IS NOT NULL`
+		q := opsCollectorPercentileQuery("first_token_ms")
 
 		var p50, p90, p95, p99 sql.NullFloat64
 		var avg sql.NullFloat64
@@ -569,12 +557,14 @@ func (c *OpsMetricsCollector) queryAccountSwitchCount(ctx context.Context, start
 	q := `
 SELECT
   COALESCE(SUM(CASE
-    WHEN split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
+    WHEN CASE WHEN instr(json_extract(ev.value, '$.kind'), ':') > 0
+         THEN substr(json_extract(ev.value, '$.kind'), 1, instr(json_extract(ev.value, '$.kind'), ':') - 1)
+         ELSE json_extract(ev.value, '$.kind') END IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
     ELSE 0
   END), 0) AS switch_count
 FROM ops_error_logs o
-CROSS JOIN LATERAL jsonb_array_elements(
-  COALESCE(NULLIF(o.upstream_errors, 'null'::jsonb), '[]'::jsonb)
+CROSS JOIN json_each(
+  COALESCE(NULLIF(o.upstream_errors, 'null'), '[]')
 ) AS ev
 WHERE o.created_at >= $1 AND o.created_at < $2
   AND o.is_count_tokens = FALSE`
@@ -833,27 +823,6 @@ func (c *OpsMetricsCollector) checkDB(ctx context.Context) bool {
 	return one == 1
 }
 
-func (c *OpsMetricsCollector) checkRedis(ctx context.Context) bool {
-	if c == nil || c.redisClient == nil {
-		return false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return c.redisClient.Ping(ctx).Err() == nil
-}
-
-func (c *OpsMetricsCollector) redisPoolStats() (total int, idle int, ok bool) {
-	if c == nil || c.redisClient == nil {
-		return 0, 0, false
-	}
-	stats := c.redisClient.PoolStats()
-	if stats == nil {
-		return 0, 0, false
-	}
-	return int(stats.TotalConns), int(stats.IdleConns), true
-}
-
 func (c *OpsMetricsCollector) dbPoolStats() (active int, idle int) {
 	if c == nil || c.db == nil {
 		return 0, 0
@@ -862,41 +831,16 @@ func (c *OpsMetricsCollector) dbPoolStats() (active int, idle int) {
 	return stats.InUse, stats.Idle
 }
 
-var opsMetricsCollectorReleaseScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
+// tryAcquireLeaderLock 单进程部署下退化为进程内互斥锁（ops_advisory_lock.go），
+// 替代原 Redis SETNX + Lua 释放脚本的多实例 leader 选举。
 func (c *OpsMetricsCollector) tryAcquireLeaderLock(ctx context.Context) (func(), bool) {
-	if c == nil || c.redisClient == nil {
+	if c == nil {
 		return nil, true
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	ok, err := c.redisClient.SetNX(ctx, opsMetricsCollectorLeaderLockKey, c.instanceID, opsMetricsCollectorLeaderLockTTL).Result()
-	if err != nil {
-		// Prefer fail-closed to avoid stampeding the database when Redis is flaky.
-		// Fallback to a DB advisory lock when Redis is present but unavailable.
-		release, ok := tryAcquireDBAdvisoryLock(ctx, c.db, opsMetricsCollectorAdvisoryLockID)
-		if !ok {
-			c.maybeLogSkip()
-			return nil, false
-		}
-		return release, true
-	}
+	release, ok := tryAcquireDBAdvisoryLock(ctx, c.db, opsMetricsCollectorAdvisoryLockID)
 	if !ok {
 		c.maybeLogSkip()
 		return nil, false
-	}
-
-	release := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _ = opsMetricsCollectorReleaseScript.Run(ctx, c.redisClient, []string{opsMetricsCollectorLeaderLockKey}, c.instanceID).Result()
 	}
 	return release, true
 }

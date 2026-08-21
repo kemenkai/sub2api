@@ -30,16 +30,16 @@ func TestBulkUpdateEnsuresCodexFingerprintSeedWithPerRowSQL(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, exec.execQueries)
 	query := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, query, "jsonb_set")
-	require.Contains(t, query, "gen_random_uuid()::text")
+	require.Contains(t, query, "json_set")
+	require.Contains(t, query, "randomblob")
 	require.Contains(t, query, "platform = 'openai' AND type = 'oauth'")
-	require.Contains(t, query, "to_jsonb(extra ->> 'codex_fingerprint_seed')")
-	require.Contains(t, query, codexFingerprintSeedCanonicalPattern)
+	require.Contains(t, query, "extra ->> 'codex_fingerprint_seed'")
+	require.Contains(t, query, codexFingerprintSeedGlob)
 	require.NotContains(t, query, "22222222-2222-4222-8222-222222222222")
 	require.NotEmpty(t, exec.execArgs)
-	payload, ok := exec.execArgs[0][0].([]byte)
+	payload, ok := exec.execArgs[0][0].(string)
 	require.True(t, ok)
-	require.Equal(t, `{"codex_fingerprint_mode":"session"}`, string(payload))
+	require.Equal(t, `"session"`, payload)
 }
 
 func TestUpdateExtraEnsuresCodexFingerprintSeedAtomicallyWhenEnabling(t *testing.T) {
@@ -50,8 +50,8 @@ func TestUpdateExtraEnsuresCodexFingerprintSeedAtomicallyWhenEnabling(t *testing
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
-	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*jsonb_set.*gen_random_uuid\(\)::text.*WHERE id = \$2 AND deleted_at IS NULL`).
-		WithArgs(`{"codex_fingerprint_mode":"device"}`, int64(27)).
+	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*json_set.*randomblob.*WHERE id = \$3 AND deleted_at IS NULL`).
+		WithArgs(`"device"`, sqlmock.AnyArg(), int64(27)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(27), nil, nil, sqlmock.AnyArg()).
@@ -76,8 +76,8 @@ func TestBulkUpdateCodexFingerprintSeedRollsBackWhenUpdateFails(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
-	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*gen_random_uuid\(\)::text.*WHERE id = ANY\(\$2\)`).
-		WithArgs(sqlmock.AnyArg(), `{27,28}`).
+	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*randomblob.*WHERE id IN \(\$3,\$4\)`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(27), int64(28)).
 		WillReturnError(errors.New("update failed"))
 	mock.ExpectRollback()
 
@@ -102,8 +102,8 @@ func TestBulkUpdateCodexFingerprintSeedRollsBackWhenOutboxFails(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
-	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*gen_random_uuid\(\)::text.*WHERE id = ANY\(\$2\)`).
-		WithArgs(sqlmock.AnyArg(), `{27,28}`).
+	mock.ExpectExec(`(?s)UPDATE accounts SET extra = .*randomblob.*WHERE id IN \(\$3,\$4\)`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(27), int64(28)).
 		WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WillReturnError(errors.New("outbox failed"))

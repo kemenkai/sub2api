@@ -4,41 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const tempUnschedPrefix = "temp_unsched:account:"
 
-var tempUnschedSetScript = redis.NewScript(`
-	local key = KEYS[1]
-	local new_until = tonumber(ARGV[1])
-	local new_value = ARGV[2]
-	local new_ttl = tonumber(ARGV[3])
-
-	local existing = redis.call('GET', key)
-	if existing then
-		local ok, existing_data = pcall(cjson.decode, existing)
-		if ok and existing_data and existing_data.until_unix then
-			local existing_until = tonumber(existing_data.until_unix)
-			if existing_until and new_until <= existing_until then
-				return 0
-			end
-		end
-	end
-
-	redis.call('SET', key, new_value, 'EX', new_ttl)
-	return 1
-`)
-
+// tempUnschedCache 临时不可调度状态缓存（进程内实现）。
+//
+// 单进程语义说明：原 Lua 脚本（GET → 比较 until_unix → 仅延长地 SET）的原子性
+// 由实例级互斥锁保证，单进程下与脚本语义等价。
 type tempUnschedCache struct {
-	rdb *redis.Client
+	store *memoryStore
+	mu    sync.Mutex
 }
 
-func NewTempUnschedCache(rdb *redis.Client) service.TempUnschedCache {
-	return &tempUnschedCache{rdb: rdb}
+func NewTempUnschedCache(store *memoryStore) service.TempUnschedCache {
+	return &tempUnschedCache{store: store}
 }
 
 // SetTempUnsched 设置临时不可调度状态（只延长不缩短）
@@ -55,25 +39,30 @@ func (c *tempUnschedCache) SetTempUnsched(ctx context.Context, accountID int64, 
 		return nil // 已过期，不设置
 	}
 
-	ttlSeconds := int(ttl.Seconds())
-	if ttlSeconds < 1 {
-		ttlSeconds = 1
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// 仅当新的 until_unix 晚于现有值时才覆盖（只延长不缩短）
+	if existing, found := c.store.Get(key); found {
+		var existingState service.TempUnschedState
+		if err := json.Unmarshal([]byte(existing), &existingState); err == nil {
+			if state.UntilUnix <= existingState.UntilUnix {
+				return nil
+			}
+		}
 	}
 
-	_, err = tempUnschedSetScript.Run(ctx, c.rdb, []string{key}, state.UntilUnix, string(stateJSON), ttlSeconds).Result()
-	return err
+	c.store.Set(key, string(stateJSON), ttl)
+	return nil
 }
 
 // GetTempUnsched 获取临时不可调度状态
 func (c *tempUnschedCache) GetTempUnsched(ctx context.Context, accountID int64) (*service.TempUnschedState, error) {
 	key := fmt.Sprintf("%s%d", tempUnschedPrefix, accountID)
 
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err == redis.Nil {
+	val, found := c.store.Get(key)
+	if !found {
 		return nil, nil
-	}
-	if err != nil {
-		return nil, err
 	}
 
 	var state service.TempUnschedState
@@ -87,5 +76,6 @@ func (c *tempUnschedCache) GetTempUnsched(ctx context.Context, accountID int64) 
 // DeleteTempUnsched 删除临时不可调度状态
 func (c *tempUnschedCache) DeleteTempUnsched(ctx context.Context, accountID int64) error {
 	key := fmt.Sprintf("%s%d", tempUnschedPrefix, accountID)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }

@@ -229,6 +229,10 @@ Nginx 默认会丢弃名称中含下划线的请求头（如 `session_id`），�
 
 ## 部署方式
 
+> **本分支（sqlite-local）为 SQLite 本地单文件版**：无需 PostgreSQL / Redis / Docker，`make build` 后单二进制直接运行。详见 [LOCAL_RUN.md](LOCAL_RUN.md)。以下为上游原版部署文档（在本分支不再适用）。
+
+
+
 ### 方式一：脚本安装（推荐）
 
 一键安装脚本，自动从 GitHub Releases 下载预编译的二进制文件。

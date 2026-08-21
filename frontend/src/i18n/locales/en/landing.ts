@@ -195,33 +195,9 @@ export default {
     description: 'Configure your Sub2API instance',
     database: {
       title: 'Database Configuration',
-      description: 'Connect to your PostgreSQL database',
-      host: 'Host',
-      port: 'Port',
-      username: 'Username',
-      password: 'Password',
-      databaseName: 'Database Name',
-      sslMode: 'SSL Mode',
-      passwordPlaceholder: 'Password',
-      ssl: {
-        disable: 'Disable',
-        require: 'Require',
-        verifyCa: 'Verify CA',
-        verifyFull: 'Verify Full'
-      }
-    },
-    redis: {
-      title: 'Redis Configuration',
-      description: 'Connect to your Redis server',
-      host: 'Host',
-      port: 'Port',
-      username: 'Username (optional)',
-      password: 'Password (optional)',
-      database: 'Database',
-      usernamePlaceholder: 'Leave empty for default user',
-      passwordPlaceholder: 'Password',
-      enableTls: 'Enable TLS',
-      enableTlsHint: 'Use TLS when connecting to Redis (public CA certs)'
+      description: 'Configure the local SQLite database file',
+      path: 'Database File Path',
+      pathHint: 'Local SQLite database file, no external services required'
     },
     admin: {
       title: 'Admin Account',
@@ -237,7 +213,6 @@ export default {
       title: 'Ready to Install',
       description: 'Review your configuration and complete setup',
       database: 'Database',
-      redis: 'Redis',
       adminEmail: 'Admin Email'
     },
     status: {

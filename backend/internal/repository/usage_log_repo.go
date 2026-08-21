@@ -36,12 +36,18 @@ const usageLogSuccessFilterUL = "ul.actual_cost > 0"
 // 配套要求查询里 LEFT JOIN groups g ON g.id = ul.group_id 与 LEFT JOIN accounts a ON a.id = ul.account_id。
 const usageLogEffectivePlatformExpr = "CASE WHEN g.platform = 'composite' THEN a.platform ELSE COALESCE(NULLIF(g.platform,''), a.platform) END"
 
-// dateFormatWhitelist 将 granularity 参数映射为 PostgreSQL TO_CHAR 格式字符串，防止外部输入直接拼入 SQL
+// dateFormatWhitelist 将 granularity 参数映射为 SQLite 日期分组表达式模板（{col} 为列占位符），
+// 防止外部输入直接拼入 SQL。
+//
+// SQLite 下 DATETIME 列存的是 Go time.Time 绑定产生的 RFC3339 文本（带本地时区偏移），
+// substr 截取即得到本地墙钟时间的分组键，与 PG 在应用会话时区下 TO_CHAR 的渲染语义一致。
+// 不用 strftime 直接解析原值的原因：SQLite 时间函数无法解析纳秒小数秒（返回 NULL），
+// 而 substr 对任意小数秒/偏移写法都稳健。week 用 %G/%V（ISO 年/周）对应 PG 的 IYYY-IW。
 var dateFormatWhitelist = map[string]string{
-	"hour":  "YYYY-MM-DD HH24:00",
-	"day":   "YYYY-MM-DD",
-	"week":  "IYYY-IW",
-	"month": "YYYY-MM",
+	"hour":  `substr({col}, 1, 13) || ':00'`,
+	"day":   `substr({col}, 1, 10)`,
+	"week":  `strftime('%G', substr({col}, 1, 19)) || '-' || strftime('%V', substr({col}, 1, 19))`,
+	"month": `substr({col}, 1, 7)`,
 }
 
 // safeDateFormat 根据白名单获取 dateFormat，未匹配时返回默认值
@@ -49,7 +55,12 @@ func safeDateFormat(granularity string) string {
 	if f, ok := dateFormatWhitelist[granularity]; ok {
 		return f
 	}
-	return "YYYY-MM-DD"
+	return `substr({col}, 1, 10)`
+}
+
+// dateGroupExpr 把 safeDateFormat 模板实例化为指定列的分组表达式。
+func dateGroupExpr(granularity string, column string) string {
+	return strings.ReplaceAll(safeDateFormat(granularity), "{col}", column)
 }
 
 // appendRawUsageLogModelWhereCondition keeps direct model filters on the raw model column for backward
@@ -169,6 +180,17 @@ func buildWhere(conditions []string) string {
 		return ""
 	}
 	return "WHERE " + strings.Join(conditions, " AND ")
+}
+
+// int64InCondition 生成 "column IN ($n,$n+1,...)" 条件并追加参数（SQLite 无数组类型，
+// 替代 PG 的 column = ANY($n) + pq.Array 写法）。
+func int64InCondition(column string, ids []int64, args []any) (string, []any) {
+	placeholders := make([]string, len(ids))
+	for i, id := range ids {
+		placeholders[i] = fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, id)
+	}
+	return fmt.Sprintf("%s IN (%s)", column, strings.Join(placeholders, ",")), args
 }
 
 func appendRequestTypeOrStreamWhereCondition(conditions []string, args []any, requestType *int16, stream *bool) ([]string, []any) {

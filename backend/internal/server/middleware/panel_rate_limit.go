@@ -12,7 +12,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 )
 
 // panelRateLimitWindow 面板限流固定窗口时长（所有档位均按每分钟计数）。
@@ -31,16 +30,16 @@ type panelRateLimitAllower interface {
 //   - 公开接口按安全客户端 IP 计数：仅统计全局单播地址，回环/内网/链路本地
 //     地址（反代内部转发地址）直接跳过，避免误拦整条反代链路的流量。
 //   - 配置走进程内缓存（60s TTL），热路径零 DB 访问。
-//   - Redis 异常一律 fail-open：限流是保护措施，不能反过来把面板打挂。
+//   - 限流计数为进程内固定窗口实现（单进程部署无跨实例协调需求）。
 type PanelRateLimiter struct {
 	limiter        panelRateLimitAllower
 	settingService *service.SettingService
 }
 
 // NewPanelRateLimiter 创建面板限流器。
-func NewPanelRateLimiter(redisClient *redis.Client, settingService *service.SettingService) *PanelRateLimiter {
+func NewPanelRateLimiter(store *middleware.RateLimitStore, settingService *service.SettingService) *PanelRateLimiter {
 	return &PanelRateLimiter{
-		limiter:        middleware.NewRateLimiter(redisClient),
+		limiter:        middleware.NewRateLimiter(store),
 		settingService: settingService,
 	}
 }
@@ -88,7 +87,7 @@ func (p *PanelRateLimiter) userScoped(scope string, limitOf func(service.PanelRa
 		key := "panel:" + scope + ":user:" + strconv.FormatInt(subject.UserID, 10)
 		result, err := p.limiter.Allow(c.Request.Context(), key, limit, panelRateLimitWindow)
 		if err != nil {
-			// fail-open：Redis 异常不阻断面板访问
+			// fail-open：底层存储异常不阻断面板访问
 			slog.Warn("panel rate limit check failed, allowing request", "scope", scope, "error", err)
 			c.Next()
 			return

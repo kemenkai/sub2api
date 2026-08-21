@@ -39,11 +39,11 @@ func TestPromptServiceHasExplicitIdempotentLifecycle(t *testing.T) {
 	config := NewConfigManager(nil, staticSettingRepository{values: map[string]string{
 		SettingKeyPromptAuditConfig: "",
 		SettingKeyRiskControl:       "false",
-	}}, nil, prefixEncryptor{}, testTotpKeyConfig())
+	}}, prefixEncryptor{}, testTotpKeyConfig())
 	service := NewPromptService(
 		config,
 		NewPostgreSQLRepository(nil),
-		NewRedisPayloadStore(nil),
+		NewRedisPayloadStore(),
 		NewOpenAICompatibleScanner(),
 		NewAtomicMetrics(),
 	)

@@ -7,21 +7,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func newLeaderLockTestCache(t *testing.T) (*leaderLockCache, *miniredis.Miniredis) {
+func newLeaderLockTestCache(t *testing.T) *leaderLockCache {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	return &leaderLockCache{rdb: rdb}, mr
+	return &leaderLockCache{store: NewMemoryStore()}
 }
 
 func TestLeaderLockCache_AcquireContendedRelease(t *testing.T) {
-	cache, _ := newLeaderLockTestCache(t)
+	cache := newLeaderLockTestCache(t)
 	ctx := context.Background()
 	const key = "dashboard:aggregation:leader"
 
@@ -43,7 +38,7 @@ func TestLeaderLockCache_AcquireContendedRelease(t *testing.T) {
 // A stale owner whose lock expired and was re-acquired by a peer must not delete
 // the peer's lock when its late release fires (compare-and-delete by owner).
 func TestLeaderLockCache_ReleaseIsCompareAndDelete(t *testing.T) {
-	cache, _ := newLeaderLockTestCache(t)
+	cache := newLeaderLockTestCache(t)
 	ctx := context.Background()
 	const key = "payment:order:expiry:leader"
 
@@ -52,26 +47,26 @@ func TestLeaderLockCache_ReleaseIsCompareAndDelete(t *testing.T) {
 	require.True(t, ok)
 
 	// Simulate A's lock expiring and peer B taking ownership.
-	require.NoError(t, cache.rdb.Set(ctx, leaderLockKeyPrefix+key, "B", time.Minute).Err())
+	cache.store.Set(leaderLockKeyPrefix+key, "B", time.Minute)
 
 	// A's stale release must be a no-op against B's lock.
 	require.NoError(t, cache.ReleaseLeaderLock(ctx, key, "A"))
 
-	val, err := cache.rdb.Get(ctx, leaderLockKeyPrefix+key).Result()
-	require.NoError(t, err)
+	val, found := cache.store.Get(leaderLockKeyPrefix + key)
+	require.True(t, found)
 	require.Equal(t, "B", val, "stale owner must not delete the new owner's lock")
 }
 
 func TestLeaderLockCache_TTLExpires(t *testing.T) {
-	cache, mr := newLeaderLockTestCache(t)
+	cache := newLeaderLockTestCache(t)
 	ctx := context.Background()
 	const key = "subscription:expiry:reminder:leader"
 
-	ok, err := cache.TryAcquireLeaderLock(ctx, key, "A", time.Minute)
+	ok, err := cache.TryAcquireLeaderLock(ctx, key, "A", 50*time.Millisecond)
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	mr.FastForward(2 * time.Minute)
+	time.Sleep(100 * time.Millisecond)
 
 	ok, err = cache.TryAcquireLeaderLock(ctx, key, "B", time.Minute)
 	require.NoError(t, err)

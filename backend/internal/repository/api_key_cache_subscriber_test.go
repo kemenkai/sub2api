@@ -6,16 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
-	server := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	defer func() { _ = client.Close() }()
-	cache := NewAPIKeyCache(client)
+	cache := NewAPIKeyCache(NewMemoryStore())
 	ctx, cancel := context.WithCancel(context.Background())
 	received := make(chan string, 1)
 	returned := make(chan error, 1)
@@ -25,7 +20,7 @@ func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
 
 	var value string
 	require.Eventually(t, func() bool {
-		require.NoError(t, client.Publish(context.Background(), authCacheInvalidateChannel, "hash").Err())
+		require.NoError(t, cache.PublishAuthCacheInvalidation(context.Background(), "hash"))
 		select {
 		case value = <-received:
 			return true
@@ -36,7 +31,7 @@ func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
 	require.Equal(t, "hash", value)
 	select {
 	case err := <-returned:
-		t.Fatalf("subscriber returned while connection was active: %v", err)
+		t.Fatalf("subscriber returned while subscription was active: %v", err)
 	default:
 	}
 	cancel()

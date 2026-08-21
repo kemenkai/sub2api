@@ -69,7 +69,6 @@ type Config struct {
 	Billing                 BillingConfig                 `mapstructure:"billing"`
 	Turnstile               TurnstileConfig               `mapstructure:"turnstile"`
 	Database                DatabaseConfig                `mapstructure:"database"`
-	Redis                   RedisConfig                   `mapstructure:"redis"`
 	Ops                     OpsConfig                     `mapstructure:"ops"`
 	JWT                     JWTConfig                     `mapstructure:"jwt"`
 	Totp                    TotpConfig                    `mapstructure:"totp"`
@@ -1433,24 +1432,11 @@ func (s *ServerConfig) Address() string {
 	return fmt.Sprintf("%s:%d", s.Host, s.Port)
 }
 
-// DatabaseConfig 数据库连接配置
-// 性能优化：新增连接池参数，避免频繁创建/销毁连接
+// DatabaseConfig 数据库配置（SQLite 本地文件）。
+// SQLite 为单写者嵌入式数据库，无需连接池参数：驱动固定为单连接（MaxOpenConns=1）。
 type DatabaseConfig struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	User     string `mapstructure:"user"`
-	Password string `mapstructure:"password"`
-	DBName   string `mapstructure:"dbname"`
-	SSLMode  string `mapstructure:"sslmode"`
-	// 连接池配置（性能优化：可配置化连接池参数）
-	// MaxOpenConns: 最大打开连接数，控制数据库连接上限，防止资源耗尽
-	MaxOpenConns int `mapstructure:"max_open_conns"`
-	// MaxIdleConns: 最大空闲连接数，保持热连接减少建连延迟
-	MaxIdleConns int `mapstructure:"max_idle_conns"`
-	// ConnMaxLifetimeMinutes: 连接最大存活时间，防止长连接导致的资源泄漏
-	ConnMaxLifetimeMinutes int `mapstructure:"conn_max_lifetime_minutes"`
-	// ConnMaxIdleTimeMinutes: 空闲连接最大存活时间，及时释放不活跃连接
-	ConnMaxIdleTimeMinutes int `mapstructure:"conn_max_idle_time_minutes"`
+	// Path: SQLite 数据库文件路径（相对路径基于进程工作目录）
+	Path string `mapstructure:"path"`
 	// UserPlatformQuotaFlusherEnabled: 是否启用 user×platform 配额写聚合 flusher
 	UserPlatformQuotaFlusherEnabled bool `mapstructure:"user_platform_quota_flusher_enabled"`
 	// UserPlatformQuotaFlushIntervalMs: flusher 刷写间隔（毫秒）
@@ -1460,64 +1446,8 @@ type DatabaseConfig struct {
 	UserPlatformQuotaFlushBatchSize int `mapstructure:"user_platform_quota_flush_batch_size"`
 }
 
-func (d *DatabaseConfig) DSN() string {
-	// 当密码为空时不包含 password 参数，避免 libpq 解析错误
-	if d.Password == "" {
-		return fmt.Sprintf(
-			"host=%s port=%d user=%s dbname=%s sslmode=%s",
-			d.Host, d.Port, d.User, d.DBName, d.SSLMode,
-		)
-	}
-	return fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		d.Host, d.Port, d.User, d.Password, d.DBName, d.SSLMode,
-	)
-}
-
-// DSNWithTimezone returns DSN with timezone setting
-func (d *DatabaseConfig) DSNWithTimezone(tz string) string {
-	if tz == "" {
-		tz = "Asia/Shanghai"
-	}
-	// 当密码为空时不包含 password 参数，避免 libpq 解析错误
-	if d.Password == "" {
-		return fmt.Sprintf(
-			"host=%s port=%d user=%s dbname=%s sslmode=%s TimeZone=%s",
-			d.Host, d.Port, d.User, d.DBName, d.SSLMode, tz,
-		)
-	}
-	return fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s TimeZone=%s",
-		d.Host, d.Port, d.User, d.Password, d.DBName, d.SSLMode, tz,
-	)
-}
-
-// RedisConfig Redis 连接配置
 // 性能优化：新增连接池和超时参数，提升高并发场景下的吞吐量
-type RedisConfig struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	Username string `mapstructure:"username"`
-	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db"`
-	// 连接池与超时配置（性能优化：可配置化连接池参数）
-	// DialTimeoutSeconds: 建立连接超时，防止慢连接阻塞
-	DialTimeoutSeconds int `mapstructure:"dial_timeout_seconds"`
-	// ReadTimeoutSeconds: 读取超时，避免慢查询阻塞连接池
-	ReadTimeoutSeconds int `mapstructure:"read_timeout_seconds"`
-	// WriteTimeoutSeconds: 写入超时，避免慢写入阻塞连接池
-	WriteTimeoutSeconds int `mapstructure:"write_timeout_seconds"`
-	// PoolSize: 连接池大小，控制最大并发连接数
-	PoolSize int `mapstructure:"pool_size"`
-	// MinIdleConns: 最小空闲连接数，保持热连接减少冷启动延迟
-	MinIdleConns int `mapstructure:"min_idle_conns"`
-	// EnableTLS: 是否启用 TLS/SSL 连接
-	EnableTLS bool `mapstructure:"enable_tls"`
-}
 
-func (r *RedisConfig) Address() string {
-	return fmt.Sprintf("%s:%d", r.Host, r.Port)
-}
 
 type OpsConfig struct {
 	// Enabled controls whether ops features should run.
@@ -2081,33 +2011,11 @@ func setDefaults() {
 	viper.SetDefault("dingtalk_connect.require_email", true)
 	viper.SetDefault("dingtalk_connect.username_overwrite_policy", "if_empty")
 
-	// Database
-	viper.SetDefault("database.host", "localhost")
-	viper.SetDefault("database.port", 5432)
-	viper.SetDefault("database.user", "postgres")
-	viper.SetDefault("database.password", "postgres")
-	viper.SetDefault("database.dbname", "sub2api")
-	viper.SetDefault("database.sslmode", "prefer")
-	viper.SetDefault("database.max_open_conns", 256)
-	viper.SetDefault("database.max_idle_conns", 128)
-	viper.SetDefault("database.conn_max_lifetime_minutes", 30)
-	viper.SetDefault("database.conn_max_idle_time_minutes", 5)
+	// Database（SQLite 本地文件）
+	viper.SetDefault("database.path", "./data/sub2api.db")
 	viper.SetDefault("database.user_platform_quota_flusher_enabled", false)
 	viper.SetDefault("database.user_platform_quota_flush_interval_ms", 2000)
 	viper.SetDefault("database.user_platform_quota_flush_batch_size", 1000)
-
-	// Redis
-	viper.SetDefault("redis.host", "localhost")
-	viper.SetDefault("redis.port", 6379)
-	viper.SetDefault("redis.username", "")
-	viper.SetDefault("redis.password", "")
-	viper.SetDefault("redis.db", 0)
-	viper.SetDefault("redis.dial_timeout_seconds", 5)
-	viper.SetDefault("redis.read_timeout_seconds", 3)
-	viper.SetDefault("redis.write_timeout_seconds", 3)
-	viper.SetDefault("redis.pool_size", 1024)
-	viper.SetDefault("redis.min_idle_conns", 128)
-	viper.SetDefault("redis.enable_tls", false)
 
 	// Batch Image queue
 	viper.SetDefault("batch_image.enabled", false)
@@ -2949,38 +2857,8 @@ func (c *Config) Validate() error {
 	if c.Billing.MinimumBalanceReserve < 0 {
 		return fmt.Errorf("billing.minimum_balance_reserve must be non-negative")
 	}
-	if c.Database.MaxOpenConns <= 0 {
-		return fmt.Errorf("database.max_open_conns must be positive")
-	}
-	if c.Database.MaxIdleConns < 0 {
-		return fmt.Errorf("database.max_idle_conns must be non-negative")
-	}
-	if c.Database.MaxIdleConns > c.Database.MaxOpenConns {
-		return fmt.Errorf("database.max_idle_conns cannot exceed database.max_open_conns")
-	}
-	if c.Database.ConnMaxLifetimeMinutes < 0 {
-		return fmt.Errorf("database.conn_max_lifetime_minutes must be non-negative")
-	}
-	if c.Database.ConnMaxIdleTimeMinutes < 0 {
-		return fmt.Errorf("database.conn_max_idle_time_minutes must be non-negative")
-	}
-	if c.Redis.DialTimeoutSeconds <= 0 {
-		return fmt.Errorf("redis.dial_timeout_seconds must be positive")
-	}
-	if c.Redis.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("redis.read_timeout_seconds must be positive")
-	}
-	if c.Redis.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("redis.write_timeout_seconds must be positive")
-	}
-	if c.Redis.PoolSize <= 0 {
-		return fmt.Errorf("redis.pool_size must be positive")
-	}
-	if c.Redis.MinIdleConns < 0 {
-		return fmt.Errorf("redis.min_idle_conns must be non-negative")
-	}
-	if c.Redis.MinIdleConns > c.Redis.PoolSize {
-		return fmt.Errorf("redis.min_idle_conns cannot exceed redis.pool_size")
+	if strings.TrimSpace(c.Database.Path) == "" {
+		return fmt.Errorf("database.path must not be empty")
 	}
 	if c.BatchImage.QueueEnabled {
 		if strings.TrimSpace(c.BatchImage.QueueReadyKey) == "" {

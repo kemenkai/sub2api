@@ -811,24 +811,85 @@ FROM usage_logs ul
 
 func (r *opsRepository) queryUsageLatency(ctx context.Context, filter *service.OpsDashboardFilter, start, end time.Time) (duration service.OpsPercentiles, ttft service.OpsPercentiles, ttftSampleCount int64, err error) {
 	join, where, args, _ := buildUsageWhere(filter, start, end, 1)
+	// percentile_cont 的 SQLite 模拟：percentile_cont(p) 在排序后的 n 个值上取
+	// 0 基位置 p*(n-1)，并对相邻两行做线性插值。这里用 ROW_NUMBER 窗口 +
+	// 条件聚合重现同一语义（n=0 时返回 NULL，与 PG FILTER 后空集一致）。
 	q := `
+WITH base AS (
+  SELECT duration_ms, first_token_ms
+  FROM usage_logs ul
+  ` + join + `
+  ` + where + `
+),
+d_ord AS (
+  SELECT duration_ms AS v,
+         ROW_NUMBER() OVER (ORDER BY duration_ms) AS rn,
+         COUNT(*) OVER () AS n
+  FROM base
+  WHERE duration_ms IS NOT NULL
+),
+d_pct AS (
+  SELECT
+    MAX(CASE WHEN rn = CAST(0.50*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.50*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.50*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.50*(n-1) - CAST(0.50*(n-1) AS INTEGER)) AS p50,
+    MAX(CASE WHEN rn = CAST(0.90*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.90*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.90*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.90*(n-1) - CAST(0.90*(n-1) AS INTEGER)) AS p90,
+    MAX(CASE WHEN rn = CAST(0.95*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.95*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.95*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.95*(n-1) - CAST(0.95*(n-1) AS INTEGER)) AS p95,
+    MAX(CASE WHEN rn = CAST(0.99*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.99*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.99*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.99*(n-1) - CAST(0.99*(n-1) AS INTEGER)) AS p99
+  FROM d_ord
+),
+t_ord AS (
+  SELECT first_token_ms AS v,
+         ROW_NUMBER() OVER (ORDER BY first_token_ms) AS rn,
+         COUNT(*) OVER () AS n
+  FROM base
+  WHERE first_token_ms IS NOT NULL
+),
+t_pct AS (
+  SELECT
+    MAX(CASE WHEN rn = CAST(0.50*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.50*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.50*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.50*(n-1) - CAST(0.50*(n-1) AS INTEGER)) AS p50,
+    MAX(CASE WHEN rn = CAST(0.90*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.90*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.90*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.90*(n-1) - CAST(0.90*(n-1) AS INTEGER)) AS p90,
+    MAX(CASE WHEN rn = CAST(0.95*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.95*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.95*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.95*(n-1) - CAST(0.95*(n-1) AS INTEGER)) AS p95,
+    MAX(CASE WHEN rn = CAST(0.99*(n-1) AS INTEGER)+1 THEN v END)
+      + (MAX(CASE WHEN rn = MIN(CAST(0.99*(n-1) AS INTEGER)+2, n) THEN v END)
+         - MAX(CASE WHEN rn = CAST(0.99*(n-1) AS INTEGER)+1 THEN v END))
+        * (0.99*(n-1) - CAST(0.99*(n-1) AS INTEGER)) AS p99
+  FROM t_ord
+)
 SELECT
-  percentile_cont(0.50) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS duration_p50,
-  percentile_cont(0.90) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS duration_p90,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS duration_p95,
-  percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS duration_p99,
-  AVG(duration_ms) FILTER (WHERE duration_ms IS NOT NULL) AS duration_avg,
-  MAX(duration_ms) AS duration_max,
-  percentile_cont(0.50) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p50,
-  percentile_cont(0.90) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p90,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p95,
-  percentile_cont(0.99) WITHIN GROUP (ORDER BY first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_p99,
-  AVG(first_token_ms) FILTER (WHERE first_token_ms IS NOT NULL) AS ttft_avg,
-  MAX(first_token_ms) AS ttft_max,
-  COUNT(first_token_ms) AS ttft_sample_count
-FROM usage_logs ul
-` + join + `
-` + where
+  d_pct.p50 AS duration_p50,
+  d_pct.p90 AS duration_p90,
+  d_pct.p95 AS duration_p95,
+  d_pct.p99 AS duration_p99,
+  (SELECT AVG(duration_ms) FROM base WHERE duration_ms IS NOT NULL) AS duration_avg,
+  (SELECT MAX(duration_ms) FROM base) AS duration_max,
+  t_pct.p50 AS ttft_p50,
+  t_pct.p90 AS ttft_p90,
+  t_pct.p95 AS ttft_p95,
+  t_pct.p99 AS ttft_p99,
+  (SELECT AVG(first_token_ms) FROM base WHERE first_token_ms IS NOT NULL) AS ttft_avg,
+  (SELECT MAX(first_token_ms) FROM base) AS ttft_max,
+  (SELECT COUNT(first_token_ms) FROM base) AS ttft_sample_count
+FROM d_pct, t_pct`
 
 	var dP50, dP90, dP95, dP99 sql.NullFloat64
 	var dAvg sql.NullFloat64
@@ -926,7 +987,7 @@ func (r *opsRepository) queryPeakRates(ctx context.Context, filter *service.OpsD
 	q := `
 WITH usage_buckets AS (
   SELECT
-    date_trunc('minute', ul.created_at) AS bucket,
+    strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)) AS bucket,
     COUNT(*) AS req_cnt,
     COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS token_cnt
   FROM usage_logs ul
@@ -935,18 +996,23 @@ WITH usage_buckets AS (
   GROUP BY 1
 ),
 error_buckets AS (
-  SELECT date_trunc('minute', created_at) AS bucket, COUNT(*) AS err_cnt
+  SELECT strftime('%Y-%m-%d %H:%M:00', substr(created_at, 1, 19)) AS bucket, COUNT(*) AS err_cnt
   FROM ops_error_logs
   ` + errorWhere + `
     AND COALESCE(status_code, 0) >= 400
   GROUP BY 1
 ),
 combined AS (
-  SELECT COALESCE(u.bucket, e.bucket) AS bucket,
-         COALESCE(u.req_cnt, 0) + COALESCE(e.err_cnt, 0) AS total_req,
-         COALESCE(u.token_cnt, 0) AS total_tokens
-  FROM usage_buckets u
-  FULL OUTER JOIN error_buckets e ON u.bucket = e.bucket
+  -- SQLite 无 FULL OUTER JOIN：UNION ALL 后按 bucket 再聚合，语义等价。
+  SELECT bucket,
+         SUM(req_cnt) AS total_req,
+         SUM(token_cnt) AS total_tokens
+  FROM (
+    SELECT bucket, req_cnt, token_cnt FROM usage_buckets
+    UNION ALL
+    SELECT bucket, err_cnt, 0 FROM error_buckets
+  )
+  GROUP BY bucket
 )
 SELECT
   COALESCE(MAX(total_req), 0) AS max_req_per_min,

@@ -59,12 +59,14 @@ error_buckets AS (
 switch_buckets AS (
   SELECT ` + errorBucketExpr + ` AS bucket,
          COALESCE(SUM(CASE
-           WHEN split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
+           WHEN CASE WHEN instr(json_extract(ev.value, '$.kind'), ':') > 0
+                THEN substr(json_extract(ev.value, '$.kind'), 1, instr(json_extract(ev.value, '$.kind'), ':') - 1)
+                ELSE json_extract(ev.value, '$.kind') END IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
            ELSE 0
          END), 0) AS switch_count
   FROM ops_error_logs
-  CROSS JOIN LATERAL jsonb_array_elements(
-    COALESCE(NULLIF(upstream_errors, 'null'::jsonb), '[]'::jsonb)
+  CROSS JOIN json_each(
+    COALESCE(NULLIF(upstream_errors, 'null'), '[]')
   ) AS ev
   ` + errorWhere + `
     AND upstream_errors IS NOT NULL
@@ -206,12 +208,17 @@ error_totals AS (
   GROUP BY 1
 ),
 combined AS (
-  SELECT COALESCE(u.platform, e.platform) AS platform,
-         COALESCE(u.success_count, 0) AS success_count,
-         COALESCE(e.error_count, 0) AS error_count,
-         COALESCE(u.token_consumed, 0) AS token_consumed
-  FROM usage_totals u
-  FULL OUTER JOIN error_totals e ON u.platform = e.platform
+  -- SQLite 无 FULL OUTER JOIN：UNION ALL 后按 platform 再聚合，语义等价。
+  SELECT platform,
+         SUM(success_count) AS success_count,
+         SUM(error_count) AS error_count,
+         SUM(token_consumed) AS token_consumed
+  FROM (
+    SELECT platform, success_count, 0 AS error_count, token_consumed FROM usage_totals
+    UNION ALL
+    SELECT platform, 0, error_count, 0 FROM error_totals
+  )
+  GROUP BY platform
 )
 SELECT platform, (success_count + error_count) AS request_count, token_consumed
 FROM combined
@@ -280,18 +287,22 @@ error_totals AS (
   GROUP BY 1
 ),
 combined AS (
-  SELECT COALESCE(u.group_id, e.group_id) AS group_id,
-         COALESCE(u.group_name, g2.name, '') AS group_name,
-         COALESCE(u.success_count, 0) AS success_count,
-         COALESCE(e.error_count, 0) AS error_count,
-         COALESCE(u.token_consumed, 0) AS token_consumed
-  FROM usage_totals u
-  FULL OUTER JOIN error_totals e ON u.group_id = e.group_id
-  LEFT JOIN groups g2 ON g2.id = COALESCE(u.group_id, e.group_id)
+  -- SQLite 无 FULL OUTER JOIN：UNION ALL 后按 group_id 再聚合，语义等价。
+  SELECT group_id,
+         SUM(success_count) AS success_count,
+         SUM(error_count) AS error_count,
+         SUM(token_consumed) AS token_consumed
+  FROM (
+    SELECT group_id, success_count, 0 AS error_count, token_consumed FROM usage_totals
+    UNION ALL
+    SELECT group_id, 0, error_count, 0 FROM error_totals
+  )
+  GROUP BY group_id
 )
-SELECT group_id, group_name, (success_count + error_count) AS request_count, token_consumed
-FROM combined
-WHERE group_id IS NOT NULL
+SELECT c.group_id, COALESCE(g2.name, '') AS group_name, (c.success_count + c.error_count) AS request_count, c.token_consumed
+FROM combined c
+LEFT JOIN groups g2 ON g2.id = c.group_id
+WHERE c.group_id IS NOT NULL
 ORDER BY request_count DESC
 LIMIT $4`
 
@@ -334,23 +345,23 @@ LIMIT $4`
 func opsBucketExprForUsage(bucketSeconds int) string {
 	switch bucketSeconds {
 	case 3600:
-		return "date_trunc('hour', ul.created_at)"
+		return "strftime('%Y-%m-%d %H:00:00', substr(ul.created_at, 1, 19))"
 	case 300:
 		// 5-minute buckets in UTC.
-		return "to_timestamp(floor(extract(epoch from ul.created_at) / 300) * 300)"
+		return "datetime(unixepoch(substr(ul.created_at, 1, 19)) / 300 * 300, 'unixepoch')"
 	default:
-		return "date_trunc('minute', ul.created_at)"
+		return "strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19))"
 	}
 }
 
 func opsBucketExprForError(bucketSeconds int) string {
 	switch bucketSeconds {
 	case 3600:
-		return "date_trunc('hour', created_at)"
+		return "strftime('%Y-%m-%d %H:00:00', substr(created_at, 1, 19))"
 	case 300:
-		return "to_timestamp(floor(extract(epoch from created_at) / 300) * 300)"
+		return "datetime(unixepoch(substr(created_at, 1, 19)) / 300 * 300, 'unixepoch')"
 	default:
-		return "date_trunc('minute', created_at)"
+		return "strftime('%Y-%m-%d %H:%M:00', substr(created_at, 1, 19))"
 	}
 }
 

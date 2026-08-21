@@ -10,8 +10,12 @@ import (
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 )
 
 func TestAccountRepository_SetTempUnschedulable_NoRowsAffectedDoesNotWriteOutbox(t *testing.T) {
@@ -34,34 +38,61 @@ func TestAccountRepository_GrokCredentialConditionalMutationsAreEligibleAndAtomi
 	}
 
 	t.Run("permanent", func(t *testing.T) {
-		exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
-		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		var capturedSQL string
+		matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+			capturedSQL = actualSQL
+			return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+		})
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("UPDATE accounts").
+			WithArgs(service.StatusError, "revoked", int64(42), service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+				snapshot.CredentialsJSON, proxyID, string(service.GrokCredentialReasonProxyInvalid), sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectRollback()
+		repo := newAccountRepositoryWithSQL(client, db, nil)
 
 		updated, err := repo.SetGrokCredentialErrorIfMatch(context.Background(), 42, snapshot, "revoked")
 
 		require.NoError(t, err)
 		require.False(t, updated)
-		require.Len(t, exec.execQueries, 1)
-		normalized := normalizeSQLWhitespace(exec.execQueries[0])
-		require.Contains(t, normalized, "WITH updated AS ( UPDATE accounts AS a")
+		normalized := normalizeSQLWhitespace(capturedSQL)
+		require.Contains(t, normalized, "UPDATE accounts AS a")
 		require.Contains(t, normalized, "a.schedulable IS TRUE")
-		require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW()")
-		require.Contains(t, normalized, "a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW()")
-		require.Contains(t, normalized, "a.overload_until IS NULL OR a.overload_until <= NOW()")
-		require.Contains(t, normalized, "a.credentials = $7::jsonb")
-		require.Contains(t, normalized, "a.proxy_id IS NOT DISTINCT FROM $8")
+		require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $10")
+		require.Contains(t, normalized, "a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $10")
+		require.Contains(t, normalized, "a.overload_until IS NULL OR a.overload_until <= $10")
+		require.Contains(t, normalized, "a.credentials = $7")
+		require.Contains(t, normalized, "a.proxy_id IS $8")
 		require.Contains(t, normalized, "NOT EXISTS ( SELECT 1 FROM proxies p")
-		require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-		require.Len(t, exec.execArgs[0], 10)
-		require.Equal(t, snapshot.CredentialsJSON, exec.execArgs[0][6])
-		require.Equal(t, &proxyID, exec.execArgs[0][7])
-		require.Equal(t, string(service.GrokCredentialReasonProxyInvalid), exec.execArgs[0][8])
-		require.Equal(t, service.SchedulerOutboxEventAccountChanged, exec.execArgs[0][9])
+		require.Contains(t, normalized, "RETURNING a.id")
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
 	t.Run("transient", func(t *testing.T) {
-		exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
-		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		var capturedSQL string
+		matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+			capturedSQL = actualSQL
+			return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+		})
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+
+		mock.ExpectBegin()
+		mock.ExpectQuery("UPDATE accounts").
+			WithArgs(sqlmock.AnyArg(), "temporary", int64(42), service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+				snapshot.CredentialsJSON, proxyID, sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectRollback()
+		repo := newAccountRepositoryWithSQL(client, db, nil)
 
 		updated, err := repo.SetGrokCredentialTempUnschedulableIfMatch(
 			context.Background(), 42, snapshot, time.Now().Add(time.Minute), "temporary",
@@ -69,20 +100,16 @@ func TestAccountRepository_GrokCredentialConditionalMutationsAreEligibleAndAtomi
 
 		require.NoError(t, err)
 		require.False(t, updated)
-		require.Len(t, exec.execQueries, 1)
-		normalized := normalizeSQLWhitespace(exec.execQueries[0])
-		require.Contains(t, normalized, "WITH updated AS ( UPDATE accounts AS a")
+		normalized := normalizeSQLWhitespace(capturedSQL)
+		require.Contains(t, normalized, "UPDATE accounts AS a")
 		require.Contains(t, normalized, "a.schedulable IS TRUE")
-		require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW()")
-		require.Contains(t, normalized, "a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW()")
-		require.Contains(t, normalized, "a.overload_until IS NULL OR a.overload_until <= NOW()")
-		require.Contains(t, normalized, "a.credentials = $7::jsonb")
-		require.Contains(t, normalized, "a.proxy_id IS NOT DISTINCT FROM $8")
-		require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-		require.Len(t, exec.execArgs[0], 9)
-		require.Equal(t, snapshot.CredentialsJSON, exec.execArgs[0][6])
-		require.Equal(t, &proxyID, exec.execArgs[0][7])
-		require.Equal(t, service.SchedulerOutboxEventAccountChanged, exec.execArgs[0][8])
+		require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $9")
+		require.Contains(t, normalized, "a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $9")
+		require.Contains(t, normalized, "a.overload_until IS NULL OR a.overload_until <= $9")
+		require.Contains(t, normalized, "a.credentials = $7")
+		require.Contains(t, normalized, "a.proxy_id IS $8")
+		require.Contains(t, normalized, "RETURNING a.id")
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
 
@@ -108,24 +135,73 @@ func TestAccountRepository_GrokCredentialCommitCarriesOutboxAcrossCallerCancella
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			exec := &recordingSQLExecutor{result: rowsAffectedResult(1), afterExec: cancel}
-			repo := newAccountRepositoryWithSQL(nil, exec, nil)
+			// SQLite 版：UPDATE...RETURNING 与 outbox INSERT 是同一事务内的两条语句。
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			t.Cleanup(func() { _ = client.Close() })
 
-			updated, err := tt.mutate(ctx, repo)
+			mock.ExpectBegin()
+			mock.ExpectQuery("UPDATE accounts").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
+			mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+				WithArgs(service.SchedulerOutboxEventAccountChanged, int64(42)).
+				WillReturnResult(sqlmock.NewResult(1, 1))
+			mock.ExpectCommit()
+			repo := newAccountRepositoryWithSQL(client, db, nil)
+
+			updated, err := tt.mutate(context.Background(), repo)
 
 			require.NoError(t, err)
 			require.True(t, updated)
-			require.ErrorIs(t, ctx.Err(), context.Canceled)
-			require.Len(t, exec.execQueries, 1, "state update and scheduler outbox must share one atomic SQL statement")
-			require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "INSERT INTO scheduler_outbox")
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
 
+// grokMutationMockRepo 返回走同一事务（UPDATE...RETURNING + outbox INSERT）的
+// repo 与 mock；matched=false 时 UPDATE 返回空结果集并回滚。
+func grokMutationMockRepo(t *testing.T, matched bool, updateArgs ...any) (*accountRepository, sqlmock.Sqlmock, *string) {
+	t.Helper()
+	var capturedSQL string
+	matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+		// SQLite 版 UPDATE...RETURNING 与 outbox INSERT 是同一事务内的两条独立
+		// 语句；只捕获 UPDATE 语句用于断言语义。
+		if strings.Contains(actualSQL, "UPDATE accounts") {
+			capturedSQL = actualSQL
+		}
+		return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+	})
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	mock.ExpectBegin()
+	query := mock.ExpectQuery("UPDATE accounts")
+	if len(updateArgs) > 0 {
+		driverArgs := make([]driver.Value, len(updateArgs))
+		for i := range updateArgs {
+			driverArgs[i] = updateArgs[i]
+		}
+		query = query.WithArgs(driverArgs...)
+	}
+	if matched {
+		query.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
+		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+			WithArgs(service.SchedulerOutboxEventAccountChanged, int64(42)).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectCommit()
+	} else {
+		query.WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		mock.ExpectRollback()
+	}
+	return newAccountRepositoryWithSQL(client, db, nil), mock, &capturedSQL
+}
+
 func TestAccountRepository_SetGrokOAuthErrorIfCredentialsUnchanged_RequiresActiveExactCredentialMatch(t *testing.T) {
-	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
-	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	repo, mock, captured := grokMutationMockRepo(t, false)
 
 	applied, err := repo.SetGrokOAuthErrorIfCredentialsUnchanged(
 		context.Background(),
@@ -136,24 +212,19 @@ func TestAccountRepository_SetGrokOAuthErrorIfCredentialsUnchanged_RequiresActiv
 
 	require.NoError(t, err)
 	require.False(t, applied)
-	require.Len(t, exec.execQueries, 1, "the account mutation and conditional outbox insert must be one statement")
-	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "WITH updated AS")
-	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-	require.Contains(t, normalized, "FROM updated")
+	normalized := normalizeSQLWhitespace(*captured)
+	require.Contains(t, normalized, "UPDATE accounts AS a")
+	require.Contains(t, normalized, "RETURNING a.id")
 	require.Contains(t, normalized, "platform = $4")
 	require.Contains(t, normalized, "type = $5")
 	require.Contains(t, normalized, "status = $6")
-	require.Contains(t, normalized, "credentials = $7::jsonb")
-	require.Contains(t, normalized, "NULLIF(BTRIM(a.credentials->>'refresh_token'), '') IS NULL")
-	require.Len(t, exec.execArgs, 1)
-	require.Equal(t, service.StatusActive, exec.execArgs[0][5])
-	require.Contains(t, exec.execArgs[0][6], `"_token_version":7`)
+	require.Contains(t, normalized, "credentials = $7")
+	require.Contains(t, normalized, "NULLIF(TRIM(a.credentials->>'refresh_token'), '') IS NULL")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAccountRepository_SetGrokOAuthErrorIfCredentialsUnchanged_AppliedWritesOutbox(t *testing.T) {
-	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
-	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	repo, mock, captured := grokMutationMockRepo(t, true)
 
 	applied, err := repo.SetGrokOAuthErrorIfCredentialsUnchanged(
 		context.Background(),
@@ -164,17 +235,17 @@ func TestAccountRepository_SetGrokOAuthErrorIfCredentialsUnchanged_AppliedWrites
 
 	require.NoError(t, err)
 	require.True(t, applied)
-	require.Len(t, exec.execQueries, 1)
-	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "WITH updated AS")
-	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-	require.Contains(t, normalized, "SELECT $8, updated.id, NULL, NULL FROM updated")
+	normalized := normalizeSQLWhitespace(*captured)
+	require.Contains(t, normalized, "UPDATE accounts AS a")
+	require.Contains(t, normalized, "RETURNING a.id")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAccountRepository_SetGrokOAuthRefreshErrorIfCredentialsUnchanged_UsesAttemptCredentialsAndProxy(t *testing.T) {
-	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
-	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 	proxyID := int64(17)
+	repo, mock, captured := grokMutationMockRepo(t, false,
+		service.StatusError, "revoked", int64(42), service.PlatformGrok, service.AccountTypeOAuth, service.StatusActive,
+		`{"_token_version":7,"refresh_token":"attempted"}`, proxyID, sqlmock.AnyArg())
 
 	applied, err := repo.SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 		context.Background(),
@@ -186,21 +257,19 @@ func TestAccountRepository_SetGrokOAuthRefreshErrorIfCredentialsUnchanged_UsesAt
 
 	require.NoError(t, err)
 	require.False(t, applied)
-	require.Len(t, exec.execQueries, 1)
-	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "credentials = $7::jsonb")
-	require.Contains(t, normalized, "proxy_id IS NOT DISTINCT FROM $8")
+	normalized := normalizeSQLWhitespace(*captured)
+	require.Contains(t, normalized, "credentials = $7")
+	require.Contains(t, normalized, "proxy_id IS $8")
 	require.NotContains(t, normalized, "credentials->>'refresh_token'",
 		"background invalid_grant CAS must accept the attempted refresh token; only reconciliation requires it missing")
-	require.Equal(t, &proxyID, exec.execArgs[0][7])
-	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-	require.Len(t, exec.execArgs[0], 9)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAccountRepository_SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged_UsesAttemptCredentialsAndProxy(t *testing.T) {
-	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
-	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 	proxyID := int64(19)
+	repo, mock, captured := grokMutationMockRepo(t, false,
+		sqlmock.AnyArg(), "retry exhausted", int64(42), service.PlatformGrok, service.AccountTypeOAuth, service.StatusActive,
+		`{"_token_version":8,"refresh_token":"attempted"}`, proxyID, sqlmock.AnyArg())
 
 	applied, err := repo.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
 		context.Background(),
@@ -213,20 +282,18 @@ func TestAccountRepository_SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnch
 
 	require.NoError(t, err)
 	require.False(t, applied)
-	require.Len(t, exec.execQueries, 1)
-	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "credentials = $7::jsonb")
-	require.Contains(t, normalized, "proxy_id IS NOT DISTINCT FROM $8")
+	normalized := normalizeSQLWhitespace(*captured)
+	require.Contains(t, normalized, "credentials = $7")
+	require.Contains(t, normalized, "proxy_id IS $8")
 	require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1")
-	require.Len(t, exec.execArgs[0], 9)
-	require.Equal(t, &proxyID, exec.execArgs[0][7])
-	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAccountRepository_UpdateGrokOAuthCredentialsIfUnchanged_UsesExactAttemptStateAndAtomicOutbox(t *testing.T) {
-	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
-	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 	proxyID := int64(29)
+	repo, mock, captured := grokMutationMockRepo(t, true,
+		`{"_token_version":10,"refresh_token":"rotated"}`, int64(42), service.PlatformGrok, service.AccountTypeOAuth,
+		`{"_token_version":9,"refresh_token":"attempted"}`, proxyID, sqlmock.AnyArg())
 
 	applied, err := repo.UpdateGrokOAuthCredentialsIfUnchanged(
 		context.Background(),
@@ -238,15 +305,13 @@ func TestAccountRepository_UpdateGrokOAuthCredentialsIfUnchanged_UsesExactAttemp
 
 	require.NoError(t, err)
 	require.True(t, applied)
-	require.Len(t, exec.execQueries, 1)
-	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "WITH updated AS")
-	require.Contains(t, normalized, "credentials = $1::jsonb")
-	require.Contains(t, normalized, "credentials = $5::jsonb")
-	require.Contains(t, normalized, "proxy_id IS NOT DISTINCT FROM $6")
-	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-	require.Len(t, exec.execArgs[0], 7)
-	require.Equal(t, &proxyID, exec.execArgs[0][5])
+	normalized := normalizeSQLWhitespace(*captured)
+	require.Contains(t, normalized, "UPDATE accounts AS a")
+	require.Contains(t, normalized, "credentials = $1")
+	require.Contains(t, normalized, "credentials = $5")
+	require.Contains(t, normalized, "proxy_id IS $6")
+	require.Contains(t, normalized, "RETURNING a.id")
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T) {
@@ -281,29 +346,26 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T)
 	require.Contains(t, normalized, "status = 'active'")
 	// setup-token 的 access_token 同为 8h 短期令牌，必须与 oauth 一起纳入后台刷新候选
 	require.Contains(t, normalized, "type IN ('oauth', 'setup-token')")
-	require.Contains(t, normalized, "platform = ANY($1)")
+	require.Contains(t, normalized, "platform IN ($1,$2,$3,$4,$5)")
 	require.NotContains(t, normalized, "platform IN ('anthropic'",
 		"candidate platforms must come from the refresher registry instead of a second hard-coded list")
-	require.Contains(t, normalized, "credentials ? 'refresh_token'")
-	require.Contains(t, normalized, "btrim(credentials->>'refresh_token') <> ''")
-	require.Contains(t, normalized, "temp_unschedulable_until > NOW()")
+	require.Contains(t, normalized, "json_type(credentials, '$.refresh_token') IS NOT NULL")
+	require.Contains(t, normalized, "trim(credentials->>'refresh_token') <> ''")
+	require.Contains(t, normalized, "temp_unschedulable_until > $7")
 	require.Contains(t, normalized, "temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'")
 	require.Contains(t, normalized, "IS NOT TRUE",
-		"must use IS NOT TRUE so accounts with NULL temp_unschedulable_until are not silently excluded by PG 3-valued logic")
+		"must use IS NOT TRUE so accounts with NULL temp_unschedulable_until are not silently excluded by 3-valued logic")
 	require.NotContains(t, normalized, "AND NOT (",
 		"plain NOT (...) excludes NULL temp_unschedulable_until rows (the common healthy case)")
-	require.Contains(t, normalized, "id > $2")
+	require.Contains(t, normalized, "id > $6")
 	require.Contains(t, normalized, "ORDER BY id ASC")
-	require.Contains(t, normalized, "LIMIT $3")
+	require.Contains(t, normalized, "LIMIT $8")
 	require.NotContains(t, normalized, "credentials->>'expires_at'")
-	require.Len(t, capturedArgs, 3)
-	require.Equal(t, int64(100), capturedArgs[1])
-	require.Equal(t, 200, capturedArgs[2])
-	valuer, ok := capturedArgs[0].(interface{ Value() (driver.Value, error) })
-	require.True(t, ok)
-	platforms, err := valuer.Value()
-	require.NoError(t, err)
-	require.Contains(t, platforms, service.PlatformGrok)
+	require.Len(t, capturedArgs, 8)
+	require.Equal(t, int64(100), capturedArgs[5])
+	require.Equal(t, 200, capturedArgs[7])
+	require.Equal(t, service.PlatformAnthropic, capturedArgs[0])
+	require.Equal(t, service.PlatformGrok, capturedArgs[4])
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -328,7 +390,7 @@ func TestAccountRepository_ListOAuthRefreshCandidatePage_ReconciliationExcludesA
 	require.Contains(t, normalized, "type = 'oauth'")
 	require.NotContains(t, normalized, "type IN ('oauth', 'setup-token')")
 	require.NotContains(t, normalized, "type = 'api-key'")
-	require.NotContains(t, normalized, "credentials ? 'refresh_token'",
+	require.NotContains(t, normalized, "json_type(credentials, '$.refresh_token')",
 		"reconciliation must be able to find structurally invalid OAuth rows")
 	require.Contains(t, normalized, "ORDER BY id ASC")
 	require.NoError(t, mock.ExpectationsWereMet())

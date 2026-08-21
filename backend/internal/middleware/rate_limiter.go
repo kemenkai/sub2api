@@ -2,19 +2,19 @@ package middleware
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	ippkg "github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 )
 
-// RateLimitFailureMode Redis 故障策略
+// RateLimitFailureMode 限流故障策略。
+// 单进程内存实现下底层存储不会故障，该配置仅为保持 API 兼容而保留。
 type RateLimitFailureMode int
 
 const (
@@ -27,49 +27,61 @@ type RateLimitOptions struct {
 	FailureMode RateLimitFailureMode
 }
 
-var rateLimitScript = redis.NewScript(`
-local current = redis.call('INCR', KEYS[1])
-local ttl = redis.call('PTTL', KEYS[1])
-local repaired = 0
-if current == 1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
-elseif ttl == -1 then
-  redis.call('PEXPIRE', KEYS[1], ARGV[1])
-  repaired = 1
-end
-return {current, repaired}
-`)
-
-// rateLimitRun 允许测试覆写脚本执行逻辑
-var rateLimitRun = func(ctx context.Context, client *redis.Client, key string, windowMillis int64) (int64, bool, error) {
-	values, err := rateLimitScript.Run(ctx, client, []string{key}, windowMillis).Slice()
-	if err != nil {
-		return 0, false, err
-	}
-	if len(values) < 2 {
-		return 0, false, fmt.Errorf("rate limit script returned %d values", len(values))
-	}
-	count, err := parseInt64(values[0])
-	if err != nil {
-		return 0, false, err
-	}
-	repaired, err := parseInt64(values[1])
-	if err != nil {
-		return 0, false, err
-	}
-	return count, repaired == 1, nil
+// rateLimitWindow 单个限流 key 的固定窗口状态。
+type rateLimitWindow struct {
+	count    int64
+	expireAt time.Time
 }
 
-// RateLimiter Redis 速率限制器
+// RateLimitStore 进程内固定窗口计数底座（替代原 Redis 实现）。
+//
+// 单进程语义：所有计数操作在互斥锁下原子完成，与原 Redis INCR+PEXPIRE
+// Lua 脚本语义等价；窗口 TTL 只在创建时设置，窗口内不续期。
+type RateLimitStore struct {
+	mu      sync.Mutex
+	windows map[string]*rateLimitWindow
+}
+
+// NewRateLimitStore 创建进程内限流计数底座。
+func NewRateLimitStore() *RateLimitStore {
+	return &RateLimitStore{windows: make(map[string]*rateLimitWindow)}
+}
+
+// incr 原子递增 key 的窗口计数，返回新计数与窗口剩余时间。
+// key 不存在或窗口已过期时重置为 1 并开启新窗口。
+func (s *RateLimitStore) incr(key string, window time.Duration) (int64, time.Duration) {
+	if window < time.Millisecond {
+		window = time.Millisecond
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.windows[key]
+	if !ok || !now.Before(w.expireAt) {
+		w = &rateLimitWindow{expireAt: now.Add(window)}
+		s.windows[key] = w
+	}
+	w.count++
+	remaining := time.Until(w.expireAt)
+	if remaining < 0 {
+		remaining = 0
+	}
+	return w.count, remaining
+}
+
+// RateLimiter 进程内速率限制器
 type RateLimiter struct {
-	redis  *redis.Client
+	store  *RateLimitStore
 	prefix string
 }
 
 // NewRateLimiter 创建速率限制器实例
-func NewRateLimiter(redisClient *redis.Client) *RateLimiter {
+func NewRateLimiter(store *RateLimitStore) *RateLimiter {
+	if store == nil {
+		store = NewRateLimitStore()
+	}
 	return &RateLimiter{
-		redis:  redisClient,
+		store:  store,
 		prefix: "rate_limit:",
 	}
 }
@@ -80,30 +92,21 @@ type AllowResult struct {
 	Allowed bool
 	// Count 当前窗口内累计请求数（含本次）
 	Count int64
-	// RetryAfter 超限时距窗口重置的剩余时间（尽力而为；PTTL 不可用时回退为完整窗口）
+	// RetryAfter 超限时距窗口重置的剩余时间
 	RetryAfter time.Duration
 }
 
 // Allow 对给定 key（不含 "rate_limit:" 前缀）执行一次固定窗口计数判定。
-// 供需要自定义限流维度（如按用户 ID）的调用方使用；Redis 错误由调用方决定 fail-open/close。
-func (r *RateLimiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (AllowResult, error) {
-	redisKey := r.prefix + key
-	windowMillis := windowTTLMillis(window)
+// 供需要自定义限流维度（如按用户 ID）的调用方使用。
+// 内存实现不会产生存储错误，error 返回值恒为 nil，仅为保持接口兼容。
+func (r *RateLimiter) Allow(_ context.Context, key string, limit int, window time.Duration) (AllowResult, error) {
+	rateLimitKey := r.prefix + key
 
-	count, repaired, err := rateLimitRun(ctx, r.redis, redisKey, windowMillis)
-	if err != nil {
-		return AllowResult{}, err
-	}
-	if repaired {
-		log.Printf("[RateLimit] ttl repaired: key=%s window_ms=%d", redisKey, windowMillis)
-	}
+	count, remaining := r.store.incr(rateLimitKey, window)
 
 	result := AllowResult{Allowed: count <= int64(limit), Count: count}
 	if !result.Allowed {
-		result.RetryAfter = window
-		if ttl, ttlErr := r.redis.PTTL(ctx, redisKey).Result(); ttlErr == nil && ttl > 0 {
-			result.RetryAfter = ttl
-		}
+		result.RetryAfter = remaining
 	}
 	return result, nil
 }
@@ -138,12 +141,12 @@ func (r *RateLimiter) LimitWithOptions(key string, limit int, window time.Durati
 	return func(c *gin.Context) {
 		result, err := r.Allow(c.Request.Context(), key+":"+clientIPForRateLimit(c), limit, window)
 		if err != nil {
-			log.Printf("[RateLimit] redis error: key=%s mode=%s err=%v", r.prefix+key, failureModeLabel(failureMode), err)
+			log.Printf("[RateLimit] store error: key=%s mode=%s err=%v", r.prefix+key, failureModeLabel(failureMode), err)
 			if failureMode == RateLimitFailClose {
 				abortRateLimit(c, window)
 				return
 			}
-			// Redis 错误时放行，避免影响正常服务
+			// 存储错误时放行，避免影响正常服务
 			c.Next()
 			return
 		}
@@ -156,14 +159,6 @@ func (r *RateLimiter) LimitWithOptions(key string, limit int, window time.Durati
 
 		c.Next()
 	}
-}
-
-func windowTTLMillis(window time.Duration) int64 {
-	ttl := window.Milliseconds()
-	if ttl < 1 {
-		return 1
-	}
-	return ttl
 }
 
 func abortRateLimit(c *gin.Context, retryAfter time.Duration) {
@@ -185,21 +180,4 @@ func failureModeLabel(mode RateLimitFailureMode) string {
 		return "fail-close"
 	}
 	return "fail-open"
-}
-
-func parseInt64(value any) (int64, error) {
-	switch v := value.(type) {
-	case int64:
-		return v, nil
-	case int:
-		return int64(v), nil
-	case string:
-		parsed, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		return parsed, nil
-	default:
-		return 0, fmt.Errorf("unexpected value type %T", value)
-	}
 }

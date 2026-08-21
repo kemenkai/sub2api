@@ -74,9 +74,9 @@ func TestChannelMonitorV2WhereUsesConfiguredScopeAndEmptyFilterMeansAllConfigure
 		GroupIDs:  []int64{3, 4},
 	}
 	where, args := channelMonitorV2Where(filter, cfg, "m")
-	require.Contains(t, where, "m.platform = ANY($3)")
-	require.Contains(t, where, "m.group_id = ANY($4)")
-	require.Len(t, args, 4)
+	require.Contains(t, where, "m.platform IN ($3)")
+	require.Contains(t, where, "m.group_id IN ($4,$5)")
+	require.Len(t, args, 5)
 }
 
 func TestChannelMonitorV2WhereRejectsGroupFilterOutsideConfiguredScope(t *testing.T) {
@@ -94,17 +94,16 @@ func TestChannelMonitorV2WhereRejectsGroupFilterOutsideConfiguredScope(t *testin
 }
 
 func TestChannelMonitorV2ErrorAggregationCountsFinalUserErrorsOnly(t *testing.T) {
-	query := strings.ToLower(channelMonitorV2ErrorAggregationSQL)
+	query := strings.ToLower(channelMonitorV2ErrorMetricsUpsertSQL)
 	require.Contains(t, query, "not current_error.is_count_tokens")
 	require.Contains(t, query, "error_type = 'cyber_policy'")
-	require.Contains(t, query, "distinct on")
+	require.Contains(t, query, "row_number() over (partition by dedup_key")
 	require.Contains(t, query, "candidate_ids")
 	require.Contains(t, query, "where bucket_start >= $1 and bucket_start < $2")
 	require.Contains(t, query, "upstream_affected_requests")
-	require.Contains(t, query, "jsonb_array_length(upstream_errors) > 0")
+	require.Contains(t, query, "json_array_length(upstream_errors) > 0")
 	// request_id dedup must be time-bounded (no full-history scan).
-	require.Contains(t, query, "interval '90 minutes'")
-	require.Contains(t, query, "current_error.created_at >= $1 - interval '90 minutes'")
+	require.Contains(t, query, "current_error.created_at >= $3")
 }
 
 func TestChannelMonitorV2UsageSuccessExcludesCyberBillingRows(t *testing.T) {
@@ -147,7 +146,8 @@ func TestChannelMonitorV2TierRetentionPolicy(t *testing.T) {
 	require.Equal(t, 45*24*time.Hour, channelMonitorV2RetentionRollup12h)
 	require.Equal(t, 90*24*time.Hour, channelMonitorV2RetentionRollup1d)
 	require.Equal(t, channelMonitorV2RetentionRollup1d, channelMonitorV2MaxRetention())
-	require.Contains(t, channelMonitorV2WatermarkSQL, "INTERVAL '90 days'")
+	require.Contains(t, channelMonitorV2WatermarkSQL, "ON CONFLICT (id) DO UPDATE")
+	require.NotContains(t, channelMonitorV2WatermarkSQL, "INTERVAL") // 保留期由 Go 侧计算后作为参数传入
 
 	// Every fixed rollup second must appear with a retention rule.
 	wantSeconds := map[int]time.Duration{
@@ -188,7 +188,7 @@ func TestSameFixedRollupBucket(t *testing.T) {
 // Needles present in service.ClassifyChannelMonitorV2Error must appear in the
 // aggregation SQL CASE so rollup categories match drilldown classification.
 func TestChannelMonitorV2SQLTaxonomyContainsGoNeedles(t *testing.T) {
-	sql := channelMonitorV2ErrorAggregationSQL
+	sql := channelMonitorV2ErrorCategoryUpsertSQL
 	needles := []string{
 		"blocked keyword",
 		"invalid_api_key",
@@ -275,10 +275,10 @@ func TestChannelMonitorV2CatalogFilterClearsMultiSelectDimensions(t *testing.T) 
 	_, metricArgs := channelMonitorV2Where(filter, cfg, "m")
 
 	// Catalog WHERE still applies config scope (enabled platforms + group allow-list).
-	require.Contains(t, catalogWhere, "m.platform = ANY")
-	require.Contains(t, catalogWhere, "m.group_id = ANY")
-	require.Len(t, catalogArgs, 4) // start, end, platforms, groups
-	require.Len(t, metricArgs, 4)
+	require.Contains(t, catalogWhere, "m.platform IN ($3,$4)")
+	require.Contains(t, catalogWhere, "m.group_id IN ($5,$6)")
+	require.Len(t, catalogArgs, 6) // start, end, 2 platforms, 2 groups
+	require.Len(t, metricArgs, 4) // start, end, platform, group
 
 	// Metrics WHERE is narrower once multi-select platforms/groups are applied.
 	require.NotEqual(t, catalogArgs, metricArgs)

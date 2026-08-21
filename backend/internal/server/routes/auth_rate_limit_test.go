@@ -5,16 +5,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/middleware"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func newAuthRoutesTestRouter(redisClient *redis.Client) *gin.Engine {
+// 注：限流底座已从 Redis 切换为进程内内存（middleware.RateLimitStore），
+// 本地单进程部署下无外部故障面，原「Redis 不可用 fail-close」用例不再适用；
+// 限流阈值行为（原 integration 测试，依赖 Redis 容器）改为内存直测。
+
+func newAuthRoutesTestRouter(store *middleware.RateLimitStore) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	v1 := router.Group("/api/v1")
@@ -31,7 +34,7 @@ func newAuthRoutesTestRouter(redisClient *redis.Client) *gin.Engine {
 		servermiddleware.AuditLogMiddleware(func(c *gin.Context) {
 			c.Next()
 		}),
-		redisClient,
+		store,
 		nil,
 		nil,
 	)
@@ -39,35 +42,23 @@ func newAuthRoutesTestRouter(redisClient *redis.Client) *gin.Engine {
 	return router
 }
 
-func TestAuthRoutesRateLimitFailCloseWhenRedisUnavailable(t *testing.T) {
-	rdb := redis.NewClient(&redis.Options{
-		Addr:         "127.0.0.1:1",
-		DialTimeout:  50 * time.Millisecond,
-		ReadTimeout:  50 * time.Millisecond,
-		WriteTimeout: 50 * time.Millisecond,
-	})
-	t.Cleanup(func() {
-		_ = rdb.Close()
-	})
+func TestAuthRegisterRateLimitThresholdHitReturns429(t *testing.T) {
+	router := newAuthRoutesTestRouter(middleware.NewRateLimitStore())
+	const path = "/api/v1/auth/register"
 
-	router := newAuthRoutesTestRouter(rdb)
-	paths := []string{
-		"/api/v1/auth/register",
-		"/api/v1/auth/login",
-		"/api/v1/auth/login/2fa",
-		"/api/v1/auth/send-verify-code",
-		"/api/v1/auth/oauth/pending/send-verify-code",
-	}
-
-	for _, path := range paths {
+	for i := 1; i <= 6; i++ {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
-		req.RemoteAddr = "203.0.113.10:12345"
+		req.RemoteAddr = "198.51.100.10:23456"
 
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 
-		require.Equal(t, http.StatusTooManyRequests, w.Code, "path=%s", path)
-		require.Contains(t, w.Body.String(), "rate limit exceeded", "path=%s", path)
+		if i <= 5 {
+			require.Equal(t, http.StatusBadRequest, w.Code, "第 %d 次请求应先进入业务校验", i)
+			continue
+		}
+		require.Equal(t, http.StatusTooManyRequests, w.Code, "第 6 次请求应命中限流")
+		require.Contains(t, w.Body.String(), "rate limit exceeded")
 	}
 }

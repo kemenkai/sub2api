@@ -74,6 +74,26 @@ const (
 	FieldLongContextBillingApplied = "long_context_billing_applied"
 	// FieldAccountRateMultiplier holds the string denoting the account_rate_multiplier field in the database.
 	FieldAccountRateMultiplier = "account_rate_multiplier"
+	// FieldAccountStatsCost holds the string denoting the account_stats_cost field in the database.
+	FieldAccountStatsCost = "account_stats_cost"
+	// FieldImageInputTokens holds the string denoting the image_input_tokens field in the database.
+	FieldImageInputTokens = "image_input_tokens"
+	// FieldImageInputCost holds the string denoting the image_input_cost field in the database.
+	FieldImageInputCost = "image_input_cost"
+	// FieldImageOutputTokens holds the string denoting the image_output_tokens field in the database.
+	FieldImageOutputTokens = "image_output_tokens"
+	// FieldImageOutputCost holds the string denoting the image_output_cost field in the database.
+	FieldImageOutputCost = "image_output_cost"
+	// FieldSessionID holds the string denoting the session_id field in the database.
+	FieldSessionID = "session_id"
+	// FieldInboundEndpoint holds the string denoting the inbound_endpoint field in the database.
+	FieldInboundEndpoint = "inbound_endpoint"
+	// FieldUpstreamEndpoint holds the string denoting the upstream_endpoint field in the database.
+	FieldUpstreamEndpoint = "upstream_endpoint"
+	// FieldOpenaiWsMode holds the string denoting the openai_ws_mode field in the database.
+	FieldOpenaiWsMode = "openai_ws_mode"
+	// FieldReasoningEffort holds the string denoting the reasoning_effort field in the database.
+	FieldReasoningEffort = "reasoning_effort"
 	// FieldBillingType holds the string denoting the billing_type field in the database.
 	FieldBillingType = "billing_type"
 	// FieldStream holds the string denoting the stream field in the database.
@@ -190,6 +210,16 @@ var Columns = []string{
 	FieldRateMultiplier,
 	FieldLongContextBillingApplied,
 	FieldAccountRateMultiplier,
+	FieldAccountStatsCost,
+	FieldImageInputTokens,
+	FieldImageInputCost,
+	FieldImageOutputTokens,
+	FieldImageOutputCost,
+	FieldSessionID,
+	FieldInboundEndpoint,
+	FieldUpstreamEndpoint,
+	FieldOpenaiWsMode,
+	FieldReasoningEffort,
 	FieldBillingType,
 	FieldStream,
 	FieldDurationMs,
@@ -264,6 +294,24 @@ var (
 	DefaultRateMultiplier float64
 	// DefaultLongContextBillingApplied holds the default value on creation for the "long_context_billing_applied" field.
 	DefaultLongContextBillingApplied bool
+	// DefaultImageInputTokens holds the default value on creation for the "image_input_tokens" field.
+	DefaultImageInputTokens int
+	// DefaultImageInputCost holds the default value on creation for the "image_input_cost" field.
+	DefaultImageInputCost float64
+	// DefaultImageOutputTokens holds the default value on creation for the "image_output_tokens" field.
+	DefaultImageOutputTokens int
+	// DefaultImageOutputCost holds the default value on creation for the "image_output_cost" field.
+	DefaultImageOutputCost float64
+	// SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
+	SessionIDValidator func(string) error
+	// InboundEndpointValidator is a validator for the "inbound_endpoint" field. It is called by the builders before save.
+	InboundEndpointValidator func(string) error
+	// UpstreamEndpointValidator is a validator for the "upstream_endpoint" field. It is called by the builders before save.
+	UpstreamEndpointValidator func(string) error
+	// DefaultOpenaiWsMode holds the default value on creation for the "openai_ws_mode" field.
+	DefaultOpenaiWsMode bool
+	// ReasoningEffortValidator is a validator for the "reasoning_effort" field. It is called by the builders before save.
+	ReasoningEffortValidator func(string) error
 	// DefaultBillingType holds the default value on creation for the "billing_type" field.
 	DefaultBillingType int8
 	// DefaultStream holds the default value on creation for the "stream" field.
@@ -448,6 +496,56 @@ func ByLongContextBillingApplied(opts ...sql.OrderTermOption) OrderOption {
 // ByAccountRateMultiplier orders the results by the account_rate_multiplier field.
 func ByAccountRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldAccountRateMultiplier, opts...).ToFunc()
+}
+
+// ByAccountStatsCost orders the results by the account_stats_cost field.
+func ByAccountStatsCost(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAccountStatsCost, opts...).ToFunc()
+}
+
+// ByImageInputTokens orders the results by the image_input_tokens field.
+func ByImageInputTokens(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImageInputTokens, opts...).ToFunc()
+}
+
+// ByImageInputCost orders the results by the image_input_cost field.
+func ByImageInputCost(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImageInputCost, opts...).ToFunc()
+}
+
+// ByImageOutputTokens orders the results by the image_output_tokens field.
+func ByImageOutputTokens(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImageOutputTokens, opts...).ToFunc()
+}
+
+// ByImageOutputCost orders the results by the image_output_cost field.
+func ByImageOutputCost(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImageOutputCost, opts...).ToFunc()
+}
+
+// BySessionID orders the results by the session_id field.
+func BySessionID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSessionID, opts...).ToFunc()
+}
+
+// ByInboundEndpoint orders the results by the inbound_endpoint field.
+func ByInboundEndpoint(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldInboundEndpoint, opts...).ToFunc()
+}
+
+// ByUpstreamEndpoint orders the results by the upstream_endpoint field.
+func ByUpstreamEndpoint(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUpstreamEndpoint, opts...).ToFunc()
+}
+
+// ByOpenaiWsMode orders the results by the openai_ws_mode field.
+func ByOpenaiWsMode(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOpenaiWsMode, opts...).ToFunc()
+}
+
+// ByReasoningEffort orders the results by the reasoning_effort field.
+func ByReasoningEffort(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldReasoningEffort, opts...).ToFunc()
 }
 
 // ByBillingType orders the results by the billing_type field.

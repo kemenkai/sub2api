@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"hash/fnv"
 	"reflect"
 	"sort"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"time"
 	"unsafe"
 
-	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/authidentity"
@@ -207,28 +205,9 @@ func normalizeLockKeys(keys ...string) []string {
 	return normalized
 }
 
-func advisoryLockHash(key string) int64 {
-	hasher := fnv.New64a()
-	_, _ = hasher.Write([]byte(key))
-	return int64(hasher.Sum64())
-}
-
 func lockRepositoryScopedKeys(ctx context.Context, client *dbent.Client, exec sqlQueryExecutor, keys ...string) (func(), error) {
-	release := repositoryScopedKeyLocks.lock(keys...)
-	normalized := normalizeLockKeys(keys...)
-	if len(normalized) == 0 || client == nil || exec == nil || client.Driver().Dialect() != dialect.Postgres {
-		return release, nil
-	}
-
-	for _, key := range normalized {
-		rows, err := exec.QueryContext(ctx, "SELECT pg_advisory_xact_lock($1)", advisoryLockHash(key))
-		if err != nil {
-			release()
-			return nil, err
-		}
-		_ = rows.Close()
-	}
-	return release, nil
+	// SQLite-only 本地部署为单进程单连接：PG advisory lock 由进程内 keyed mutex 等价替代。
+	return repositoryScopedKeyLocks.lock(keys...), nil
 }
 
 func (r *userRepository) WithUserProfileIdentityTx(ctx context.Context, fn func(txCtx context.Context) error) error {
@@ -771,7 +750,7 @@ func (r *userRepository) UpsertUserAvatar(ctx context.Context, userID int64, inp
 
 	_, err = exec.ExecContext(ctx, `
 INSERT INTO user_avatars (user_id, storage_provider, storage_key, url, content_type, byte_size, sha256, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
 ON CONFLICT (user_id) DO UPDATE SET
 	storage_provider = EXCLUDED.storage_provider,
 	storage_key = EXCLUDED.storage_key,
@@ -779,7 +758,7 @@ ON CONFLICT (user_id) DO UPDATE SET
 	content_type = EXCLUDED.content_type,
 	byte_size = EXCLUDED.byte_size,
 	sha256 = EXCLUDED.sha256,
-	updated_at = NOW()`,
+	updated_at = CURRENT_TIMESTAMP`,
 		userID,
 		strings.TrimSpace(input.StorageProvider),
 		strings.TrimSpace(input.StorageKey),

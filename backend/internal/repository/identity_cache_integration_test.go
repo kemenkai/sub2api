@@ -1,67 +1,53 @@
-//go:build integration
-
 package repository
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
 )
 
-type IdentityCacheSuite struct {
-	IntegrationRedisSuite
-	cache *identityCache
+// 注：原文件基于真实 Redis（IntegrationRedisSuite，integration tag）编写，
+// 缓存实现切换为进程内内存后改为直测语义，不再依赖 Redis 容器。
+// 原 TTL 内省用例（rdb.TTL/AssertTTLWithin）因内存底座不提供 TTL 读取接口而移除。
+
+func TestIdentityCacheGetFingerprintMissing(t *testing.T) {
+	cache := NewIdentityCache(NewMemoryStore())
+
+	_, err := cache.GetFingerprint(context.Background(), 1)
+	require.ErrorIs(t, err, errIdentityCacheMiss, "expected miss error for missing fingerprint")
 }
 
-func (s *IdentityCacheSuite) SetupTest() {
-	s.IntegrationRedisSuite.SetupTest()
-	s.cache = NewIdentityCache(s.rdb).(*identityCache)
-}
+func TestIdentityCacheSetAndGetFingerprint(t *testing.T) {
+	cache := NewIdentityCache(NewMemoryStore())
+	ctx := context.Background()
 
-func (s *IdentityCacheSuite) TestGetFingerprint_Missing() {
-	_, err := s.cache.GetFingerprint(s.ctx, 1)
-	require.True(s.T(), errors.Is(err, redis.Nil), "expected redis.Nil for missing fingerprint")
-}
-
-func (s *IdentityCacheSuite) TestSetAndGetFingerprint() {
 	fp := &service.Fingerprint{ClientID: "c1", UserAgent: "ua"}
-	require.NoError(s.T(), s.cache.SetFingerprint(s.ctx, 1, fp), "SetFingerprint")
-	gotFP, err := s.cache.GetFingerprint(s.ctx, 1)
-	require.NoError(s.T(), err, "GetFingerprint")
-	require.Equal(s.T(), "c1", gotFP.ClientID)
-	require.Equal(s.T(), "ua", gotFP.UserAgent)
+	require.NoError(t, cache.SetFingerprint(ctx, 1, fp), "SetFingerprint")
+	gotFP, err := cache.GetFingerprint(ctx, 1)
+	require.NoError(t, err, "GetFingerprint")
+	require.Equal(t, "c1", gotFP.ClientID)
+	require.Equal(t, "ua", gotFP.UserAgent)
 }
 
-func (s *IdentityCacheSuite) TestFingerprint_TTL() {
-	fp := &service.Fingerprint{ClientID: "c1", UserAgent: "ua"}
-	require.NoError(s.T(), s.cache.SetFingerprint(s.ctx, 2, fp))
+func TestIdentityCacheGetFingerprintJSONCorruption(t *testing.T) {
+	store := NewMemoryStore()
+	cache := NewIdentityCache(store)
+	ctx := context.Background()
 
-	fpKey := fmt.Sprintf("%s%d", fingerprintKeyPrefix, 2)
-	ttl, err := s.rdb.TTL(s.ctx, fpKey).Result()
-	require.NoError(s.T(), err, "TTL fpKey")
-	s.AssertTTLWithin(ttl, 1*time.Second, fingerprintTTL)
+	store.Set(fingerprintKey(999), "invalid-json-data", time.Minute)
+
+	_, err := cache.GetFingerprint(ctx, 999)
+	require.Error(t, err, "expected error for corrupted JSON")
+	require.False(t, errors.Is(err, errIdentityCacheMiss), "expected decoding error, not a miss")
 }
 
-func (s *IdentityCacheSuite) TestGetFingerprint_JSONCorruption() {
-	fpKey := fmt.Sprintf("%s%d", fingerprintKeyPrefix, 999)
-	require.NoError(s.T(), s.rdb.Set(s.ctx, fpKey, "invalid-json-data", 1*time.Minute).Err(), "Set invalid JSON")
+func TestIdentityCacheSetFingerprintNil(t *testing.T) {
+	cache := NewIdentityCache(NewMemoryStore())
 
-	_, err := s.cache.GetFingerprint(s.ctx, 999)
-	require.Error(s.T(), err, "expected error for corrupted JSON")
-	require.False(s.T(), errors.Is(err, redis.Nil), "expected decoding error, not redis.Nil")
-}
-
-func (s *IdentityCacheSuite) TestSetFingerprint_Nil() {
-	err := s.cache.SetFingerprint(s.ctx, 100, nil)
-	require.NoError(s.T(), err, "SetFingerprint(nil) should succeed")
-}
-
-func TestIdentityCacheSuite(t *testing.T) {
-	suite.Run(t, new(IdentityCacheSuite))
+	err := cache.SetFingerprint(context.Background(), 100, nil)
+	require.NoError(t, err, "SetFingerprint(nil) should succeed")
 }

@@ -46,7 +46,7 @@ func TestUsageCleanupRepositoryCreateTask(t *testing.T) {
 	now := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
 
 	mock.ExpectQuery("INSERT INTO usage_cleanup_tasks").
-		WithArgs(task.Status, sqlmock.AnyArg(), task.CreatedBy, task.DeletedRows).
+		WithArgs(task.Status, sqlmock.AnyArg(), task.CreatedBy, task.DeletedRows, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at"}).AddRow(int64(1), now, now))
 
 	err := repo.CreateTask(context.Background(), task)
@@ -77,7 +77,7 @@ func TestUsageCleanupRepositoryCreateTaskQueryError(t *testing.T) {
 	}
 
 	mock.ExpectQuery("INSERT INTO usage_cleanup_tasks").
-		WithArgs(task.Status, sqlmock.AnyArg(), task.CreatedBy, task.DeletedRows).
+		WithArgs(task.Status, sqlmock.AnyArg(), task.CreatedBy, task.DeletedRows, sqlmock.AnyArg()).
 		WillReturnError(sql.ErrConnDone)
 
 	err := repo.CreateTask(context.Background(), task)
@@ -205,7 +205,7 @@ func TestUsageCleanupRepositoryClaimNextPendingTaskNone(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, int64(1800), service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, service.UsageCleanupStatusRunning, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "status", "filters", "created_by", "deleted_rows", "error_message",
 			"started_at", "finished_at", "created_at", "updated_at",
@@ -244,7 +244,7 @@ func TestUsageCleanupRepositoryClaimNextPendingTask(t *testing.T) {
 	)
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, int64(1800), service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, service.UsageCleanupStatusRunning, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(rows)
 
 	task, err := repo.ClaimNextPendingTask(context.Background(), 1800)
@@ -263,7 +263,7 @@ func TestUsageCleanupRepositoryClaimNextPendingTaskError(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, int64(1800), service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, service.UsageCleanupStatusRunning, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnError(sql.ErrConnDone)
 
 	_, err := repo.ClaimNextPendingTask(context.Background(), 1800)
@@ -292,7 +292,7 @@ func TestUsageCleanupRepositoryClaimNextPendingTaskInvalidFilters(t *testing.T) 
 	)
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, int64(1800), service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, service.UsageCleanupStatusRunning, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(rows)
 
 	_, err := repo.ClaimNextPendingTask(context.Background(), 1800)
@@ -305,7 +305,7 @@ func TestUsageCleanupRepositoryMarkTaskSucceeded(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9)).
+		WithArgs(service.UsageCleanupStatusSucceeded, int64(12), int64(9), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskSucceeded(context.Background(), 9, 12)
@@ -318,7 +318,7 @@ func TestUsageCleanupRepositoryMarkTaskFailed(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2)).
+		WithArgs(service.UsageCleanupStatusFailed, int64(4), "boom", int64(2), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.MarkTaskFailed(context.Background(), 2, 4, "boom")
@@ -358,7 +358,7 @@ func TestUsageCleanupRepositoryUpdateTaskProgress(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectExec("UPDATE usage_cleanup_tasks").
-		WithArgs(int64(123), int64(8)).
+		WithArgs(int64(123), int64(8), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	err := repo.UpdateTaskProgress(context.Background(), 8, 123)
@@ -371,7 +371,7 @@ func TestUsageCleanupRepositoryCancelTask(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusCanceled, int64(6), int64(9), service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusCanceled, int64(6), int64(9), service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(6)))
 
 	ok, err := repo.CancelTask(context.Background(), 6, 9)
@@ -385,7 +385,7 @@ func TestUsageCleanupRepositoryCancelTaskNoRows(t *testing.T) {
 	repo := &usageCleanupRepository{sql: db}
 
 	mock.ExpectQuery("UPDATE usage_cleanup_tasks").
-		WithArgs(service.UsageCleanupStatusCanceled, int64(6), int64(9), service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning).
+		WithArgs(service.UsageCleanupStatusCanceled, int64(6), int64(9), service.UsageCleanupStatusPending, service.UsageCleanupStatusRunning, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
 	ok, err := repo.CancelTask(context.Background(), 6, 9)
@@ -419,13 +419,13 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatch(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state.*FOR UPDATE`).
+	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery("DELETE FROM usage_logs").
 		WithArgs(start, end, userID, "gpt-4", 2).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(start.Add(time.Hour)).AddRow(start.Add(2 * time.Hour)))
 	mock.ExpectExec(`UPDATE usage_group_rollup_state`).
-		WithArgs(start.Add(time.Hour), "Asia/Shanghai").
+		WithArgs("2024-01-01", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -447,7 +447,7 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchAtomicallyInvalidatesGroupRol
 	filters := service.UsageCleanupFilters{StartTime: start, EndTime: end}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state.*FOR UPDATE`).
+	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery(`(?s)DELETE FROM usage_logs.*RETURNING created_at`).
 		WithArgs(start, end, 2).
@@ -455,7 +455,7 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchAtomicallyInvalidatesGroupRol
 			AddRow(firstDeletedAt).
 			AddRow(secondDeletedAt))
 	mock.ExpectExec(`UPDATE usage_group_rollup_state`).
-		WithArgs(firstDeletedAt, "Asia/Shanghai").
+		WithArgs("2026-08-01", sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -476,13 +476,13 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchRollsBackWhenInvalidationFail
 	filters := service.UsageCleanupFilters{StartTime: start, EndTime: end}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state.*FOR UPDATE`).
+	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery(`(?s)DELETE FROM usage_logs.*RETURNING created_at`).
 		WithArgs(start, end, 1).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(deletedAt))
 	mock.ExpectExec(`UPDATE usage_group_rollup_state`).
-		WithArgs(deletedAt, "Asia/Shanghai").
+		WithArgs("2026-08-01", sqlmock.AnyArg()).
 		WillReturnError(sql.ErrConnDone)
 	mock.ExpectRollback()
 
@@ -500,7 +500,7 @@ func TestUsageCleanupRepositoryDeleteUsageLogsBatchQueryError(t *testing.T) {
 	filters := service.UsageCleanupFilters{StartTime: start, EndTime: end}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state.*FOR UPDATE`).
+	mock.ExpectQuery(`SELECT id FROM usage_group_rollup_state`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery("DELETE FROM usage_logs").
 		WithArgs(start, end, 5).

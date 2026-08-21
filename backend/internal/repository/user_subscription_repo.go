@@ -77,9 +77,9 @@ func (r *userSubscriptionRepository) GetByID(ctx context.Context, id int64) (*se
 
 func (r *userSubscriptionRepository) GetByIDForUpdate(ctx context.Context, id int64) (*service.UserSubscription, error) {
 	client := clientFromContext(ctx, r.client)
+	// SQLite 单写者串行化，PG 的 FOR UPDATE 行锁无对应物，直接去掉（语义等价）。
 	m, err := client.UserSubscription.Query().
 		Where(usersubscription.IDEQ(id)).
-		ForUpdate().
 		Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
@@ -475,7 +475,7 @@ func (r *userSubscriptionRepository) IncrementUsage(ctx context.Context, id int6
 			daily_usage_usd = us.daily_usage_usd + $1,
 			weekly_usage_usd = us.weekly_usage_usd + $1,
 			monthly_usage_usd = us.monthly_usage_usd + $1,
-			updated_at = NOW()
+			updated_at = $3
 		FROM groups g
 		WHERE us.id = $2
 			AND us.deleted_at IS NULL
@@ -484,7 +484,7 @@ func (r *userSubscriptionRepository) IncrementUsage(ctx context.Context, id int6
 	`
 
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(ctx, updateSQL, costUSD, id)
+	result, err := client.ExecContext(ctx, updateSQL, costUSD, id, time.Now())
 	if err != nil {
 		return err
 	}

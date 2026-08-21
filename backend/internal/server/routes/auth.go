@@ -9,7 +9,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 )
 
 // RegisterAuthRoutes 注册认证相关路由
@@ -18,12 +17,12 @@ func RegisterAuthRoutes(
 	h *handler.Handlers,
 	jwtAuth servermiddleware.JWTAuthMiddleware,
 	auditLog servermiddleware.AuditLogMiddleware,
-	redisClient *redis.Client,
+	rateLimitStore *middleware.RateLimitStore,
 	settingService *service.SettingService,
 	panelRateLimiter *servermiddleware.PanelRateLimiter,
 ) {
-	// 创建速率限制器
-	rateLimiter := middleware.NewRateLimiter(redisClient)
+	// 创建速率限制器（进程内内存实现；本地单进程部署下无外部故障面，fail-close 语义保留）
+	rateLimiter := middleware.NewRateLimiter(rateLimitStore)
 
 	// 公开接口
 	auth := v1.Group("/auth")

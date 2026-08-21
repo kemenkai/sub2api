@@ -7,17 +7,16 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const imageTaskKeyPrefix = "image_task:"
 
 type imageTaskStore struct {
-	rdb *redis.Client
+	store *memoryStore
 }
 
-func NewImageTaskStore(rdb *redis.Client) service.ImageTaskStore {
-	return &imageTaskStore{rdb: rdb}
+func NewImageTaskStore(store *memoryStore) service.ImageTaskStore {
+	return &imageTaskStore{store: store}
 }
 
 func (s *imageTaskStore) Save(ctx context.Context, task *service.ImageTaskRecord, ttl time.Duration) error {
@@ -25,19 +24,17 @@ func (s *imageTaskStore) Save(ctx context.Context, task *service.ImageTaskRecord
 	if err != nil {
 		return err
 	}
-	return s.rdb.Set(ctx, imageTaskKey(task.ID), data, ttl).Err()
+	s.store.Set(imageTaskKey(task.ID), string(data), ttl)
+	return nil
 }
 
 func (s *imageTaskStore) Get(ctx context.Context, id string) (*service.ImageTaskRecord, error) {
-	data, err := s.rdb.Get(ctx, imageTaskKey(id)).Bytes()
-	if err != nil {
-		if err == redis.Nil {
-			return nil, service.ErrImageTaskNotFound
-		}
-		return nil, err
+	data, found := s.store.Get(imageTaskKey(id))
+	if !found {
+		return nil, service.ErrImageTaskNotFound
 	}
 	var task service.ImageTaskRecord
-	if err := json.Unmarshal(data, &task); err != nil {
+	if err := json.Unmarshal([]byte(data), &task); err != nil {
 		return nil, err
 	}
 	return &task, nil

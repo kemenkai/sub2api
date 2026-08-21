@@ -47,12 +47,9 @@ func (s *OpsService) GetDashboardOverview(ctx context.Context, filter *OpsDashbo
 		// Attach config-derived limits so the UI can show "current / max" for connection pools.
 		// These are best-effort and should never block the dashboard rendering.
 		if s != nil && s.cfg != nil {
-			if s.cfg.Database.MaxOpenConns > 0 {
-				metrics.DBMaxOpenConns = intPtr(s.cfg.Database.MaxOpenConns)
-			}
-			if s.cfg.Redis.PoolSize > 0 {
-				metrics.RedisPoolSize = intPtr(s.cfg.Redis.PoolSize)
-			}
+			// SQLite 固定单连接（MaxOpenConns=1），硬编码上报即可。
+			// 本地单进程部署已无 Redis，连接池指标仅上报 DB。
+			metrics.DBMaxOpenConns = intPtr(1)
 		}
 		overview.SystemMetrics = metrics
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {

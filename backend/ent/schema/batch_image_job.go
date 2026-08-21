@@ -54,6 +54,8 @@ func (BatchImageJob) Fields() []ent.Field {
 		field.String("request_hash").Optional().Nillable().MaxLen(128),
 		field.String("manifest_hash").Optional().Nillable().MaxLen(128),
 		field.Int("retry_count").Default(0),
+		// session_id 来自原 PG 迁移（ALTER TABLE batch_image_jobs），运行时经原生 SQL 读写
+		field.String("session_id").MaxLen(255).Optional().Nillable(),
 		field.Int("version").Default(0),
 		field.Time("output_expires_at").Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),
 		field.Time("input_deleted_at").Optional().Nillable().SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),

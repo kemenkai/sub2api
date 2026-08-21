@@ -8,11 +8,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
-
-	"github.com/lib/pq"
 )
+
+// formatAuditTime 将时间格式化为 'YYYY-MM-DD HH:MM:SS' UTC 文本。
+// prompt_audit_events/jobs 的时间戳多由 DEFAULT CURRENT_TIMESTAMP 写入（同格式），
+// 直接绑定 time.Time 会带 ' +0000 UTC' 后缀，边界秒比较会错位。
+func formatAuditTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05")
+}
+
+// auditInClause 返回从 start 开始的 count 个 $n 占位符，替代 pq.Array + ANY。
+func auditInClause(start, count int) string {
+	var sb strings.Builder
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('$')
+		sb.WriteString(strconv.Itoa(start + i))
+	}
+	return sb.String()
+}
 
 type EventFilter struct {
 	Decision   string     `json:"decision,omitempty"`
@@ -127,7 +146,11 @@ func (r *PostgreSQLRepository) DeleteEventsByIDs(ctx context.Context, ids []int6
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `DELETE FROM prompt_audit_events WHERE id=ANY($1) RETURNING job_id`, pq.Array(ids))
+	idArgs := make([]any, 0, len(ids))
+	for _, id := range ids {
+		idArgs = append(idArgs, id)
+	}
+	rows, err := tx.QueryContext(ctx, `DELETE FROM prompt_audit_events WHERE id IN (`+auditInClause(1, len(ids))+`) RETURNING job_id`, idArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +172,7 @@ func (r *PostgreSQLRepository) PreviewDelete(ctx context.Context, filter EventFi
 	if err := validateDeleteFilter(filter); err != nil {
 		return nil, err
 	}
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -188,12 +211,12 @@ func (r *PostgreSQLRepository) DeleteEventsByFilter(ctx context.Context, filter 
 		limitIndex := maxIndex + 1
 		args = append(args, snapshotMaxID, batchSize)
 		rows, err := tx.QueryContext(ctx, `
-			WITH selected AS (
+			DELETE FROM prompt_audit_events
+			WHERE id IN (
 				SELECT e.id FROM prompt_audit_events e`+where+
-			fmt.Sprintf(` AND e.id <= $%d ORDER BY e.id LIMIT $%d FOR UPDATE SKIP LOCKED`, maxIndex, limitIndex)+`
-			), deleted AS (
-				DELETE FROM prompt_audit_events e USING selected s WHERE e.id=s.id RETURNING e.job_id
-			) SELECT job_id FROM deleted`, args...)
+			fmt.Sprintf(` AND e.id <= $%d ORDER BY e.id LIMIT $%d`, maxIndex, limitIndex)+`
+			)
+			RETURNING job_id`, args...)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
@@ -295,17 +318,17 @@ func buildEventWhere(filter EventFilter, firstIndex int) (string, []any) {
 		add(" AND e.prompt_hash=$%d", filter.PromptHash)
 	}
 	if filter.Keyword != "" {
-		add(` AND (e.request_id ILIKE $%d OR e.prompt_hash ILIKE $%d OR e.redacted_preview ILIKE $%d
-			OR e.username_snapshot ILIKE $%d OR e.user_email_snapshot ILIKE $%d OR e.api_key_name_snapshot ILIKE $%d)`, "%"+TrimRunes(filter.Keyword, 128)+"%")
+		add(` AND (e.request_id LIKE $%d OR e.prompt_hash LIKE $%d OR e.redacted_preview LIKE $%d
+			OR e.username_snapshot LIKE $%d OR e.user_email_snapshot LIKE $%d OR e.api_key_name_snapshot LIKE $%d)`, "%"+TrimRunes(filter.Keyword, 128)+"%")
 		// The clause has six placeholders but add only supplied one. Rebuild it with one shared placeholder.
-		clauses[len(clauses)-1] = fmt.Sprintf(` AND (e.request_id ILIKE $%[1]d OR e.prompt_hash ILIKE $%[1]d OR e.redacted_preview ILIKE $%[1]d
-			OR e.username_snapshot ILIKE $%[1]d OR e.user_email_snapshot ILIKE $%[1]d OR e.api_key_name_snapshot ILIKE $%[1]d)`, firstIndex+len(args)-1)
+		clauses[len(clauses)-1] = fmt.Sprintf(` AND (e.request_id LIKE $%[1]d OR e.prompt_hash LIKE $%[1]d OR e.redacted_preview LIKE $%[1]d
+			OR e.username_snapshot LIKE $%[1]d OR e.user_email_snapshot LIKE $%[1]d OR e.api_key_name_snapshot LIKE $%[1]d)`, firstIndex+len(args)-1)
 	}
 	if filter.StartAt != nil {
-		add(" AND e.created_at >= $%d", filter.StartAt.UTC())
+		add(" AND e.created_at >= $%d", formatAuditTime(*filter.StartAt))
 	}
 	if filter.EndAt != nil {
-		add(" AND e.created_at <= $%d", filter.EndAt.UTC())
+		add(" AND e.created_at <= $%d", formatAuditTime(*filter.EndAt))
 	}
 	return strings.Join(clauses, ""), args
 }
@@ -377,9 +400,13 @@ func deleteOrphanJobs(ctx context.Context, tx *sql.Tx, jobIDs []int64) (int64, e
 	if len(jobIDs) == 0 {
 		return 0, nil
 	}
+	args := make([]any, 0, len(jobIDs))
+	for _, id := range jobIDs {
+		args = append(args, id)
+	}
 	result, err := tx.ExecContext(ctx, `DELETE FROM prompt_audit_jobs j
-		WHERE j.id=ANY($1) AND j.status <> 'processing'
-		AND NOT EXISTS (SELECT 1 FROM prompt_audit_events e WHERE e.job_id=j.id)`, pq.Array(jobIDs))
+		WHERE j.id IN (`+auditInClause(1, len(jobIDs))+`) AND j.status <> 'processing'
+		AND NOT EXISTS (SELECT 1 FROM prompt_audit_events e WHERE e.job_id=j.id)`, args...)
 	if err != nil {
 		return 0, err
 	}

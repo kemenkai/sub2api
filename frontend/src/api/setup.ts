@@ -19,21 +19,7 @@ export interface SetupStatus {
 }
 
 export interface DatabaseConfig {
-  host: string
-  port: number
-  user: string
-  password: string
-  dbname: string
-  sslmode: string
-}
-
-export interface RedisConfig {
-  host: string
-  port: number
-  username: string
-  password: string
-  db: number
-  enable_tls: boolean
+  path: string
 }
 
 export interface AdminConfig {
@@ -49,7 +35,6 @@ export interface ServerConfig {
 
 export interface InstallRequest {
   database: DatabaseConfig
-  redis: RedisConfig
   admin: AdminConfig
   server: ServerConfig
 }
@@ -68,17 +53,10 @@ export async function getSetupStatus(): Promise<SetupStatus> {
 }
 
 /**
- * Test database connection
+ * Test database path (SQLite file availability)
  */
 export async function testDatabase(config: DatabaseConfig): Promise<void> {
   await setupClient.post('/setup/test-db', config)
-}
-
-/**
- * Test Redis connection
- */
-export async function testRedis(config: RedisConfig): Promise<void> {
-  await setupClient.post('/setup/test-redis', config)
 }
 
 /**

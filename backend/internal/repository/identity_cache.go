@@ -3,11 +3,11 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -17,29 +17,32 @@ const (
 	maskedSessionTTL       = 15 * time.Minute
 )
 
-// fingerprintKey generates the Redis key for account fingerprint cache.
+// errIdentityCacheMiss 缓存未命中（对应原 redis.Nil 语义，调用方按 err != nil 处理）。
+var errIdentityCacheMiss = errors.New("identity cache miss")
+
+// fingerprintKey generates the cache key for account fingerprint cache.
 func fingerprintKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", fingerprintKeyPrefix, accountID)
 }
 
-// maskedSessionKey generates the Redis key for masked session ID cache.
+// maskedSessionKey generates the cache key for masked session ID cache.
 func maskedSessionKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", maskedSessionKeyPrefix, accountID)
 }
 
 type identityCache struct {
-	rdb *redis.Client
+	store *memoryStore
 }
 
-func NewIdentityCache(rdb *redis.Client) service.IdentityCache {
-	return &identityCache{rdb: rdb}
+func NewIdentityCache(store *memoryStore) service.IdentityCache {
+	return &identityCache{store: store}
 }
 
 func (c *identityCache) GetFingerprint(ctx context.Context, accountID int64) (*service.Fingerprint, error) {
 	key := fingerprintKey(accountID)
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err != nil {
-		return nil, err
+	val, found := c.store.Get(key)
+	if !found {
+		return nil, errIdentityCacheMiss
 	}
 	var fp service.Fingerprint
 	if err := json.Unmarshal([]byte(val), &fp); err != nil {
@@ -54,22 +57,21 @@ func (c *identityCache) SetFingerprint(ctx context.Context, accountID int64, fp 
 	if err != nil {
 		return err
 	}
-	return c.rdb.Set(ctx, key, val, fingerprintTTL).Err()
+	c.store.Set(key, string(val), fingerprintTTL)
+	return nil
 }
 
 func (c *identityCache) GetMaskedSessionID(ctx context.Context, accountID int64) (string, error) {
 	key := maskedSessionKey(accountID)
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err != nil {
-		if err == redis.Nil {
-			return "", nil
-		}
-		return "", err
+	val, found := c.store.Get(key)
+	if !found {
+		return "", nil
 	}
 	return val, nil
 }
 
 func (c *identityCache) SetMaskedSessionID(ctx context.Context, accountID int64, sessionID string) error {
 	key := maskedSessionKey(accountID)
-	return c.rdb.Set(ctx, key, sessionID, maskedSessionTTL).Err()
+	c.store.Set(key, sessionID, maskedSessionTTL)
+	return nil
 }

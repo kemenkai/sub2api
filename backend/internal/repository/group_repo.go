@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 
 	entsql "entgo.io/ent/dialect/sql"
 )
@@ -184,7 +184,7 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	result, err := txClient.ExecContext(
 		ctx,
 		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
-		 SELECT ag.account_id, $2, ag.priority, NOW()
+		 SELECT ag.account_id, $2, ag.priority, $5
 		 FROM account_groups ag
 		 JOIN accounts a ON a.id = ag.account_id
 		 WHERE ag.group_id = $1
@@ -195,6 +195,7 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 		groupIn.ID,
 		groupIn.RequireOAuthOnly,
 		service.AccountTypeAPIKey,
+		time.Now(),
 	)
 	if err != nil {
 		return err
@@ -244,6 +245,16 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 	modelPricing, err := json.Marshal(groupIn.ModelPricing)
 	if err != nil {
 		return fmt.Errorf("marshal group model pricing: %w", err)
+	}
+	// PG 触发器 trg_groups_auth_cache_invalidation（迁移 184/186/193）的 Go 等价：
+	// 认证快照相关列（status/is_exclusive/allow_image_generation/platform/
+	// subscription_type/rate_multiplier/peak_*/profit_*）变化时失效分组下所有 key。
+	// 先读旧值用于比对（触发器只在值真正变化时才 enqueue）。
+	oldGroup, oldErr := r.client.Group.Query().
+		Where(group.IDEQ(groupIn.ID)).
+		Only(ctx)
+	if oldErr != nil && !dbent.IsNotFound(oldErr) {
+		return translatePersistenceError(oldErr, service.ErrGroupNotFound, nil)
 	}
 	builder := r.client.Group.UpdateOneID(groupIn.ID).
 		SetName(groupIn.Name).
@@ -395,16 +406,44 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		return translatePersistenceError(err, service.ErrGroupNotFound, service.ErrGroupExists)
 	}
 	groupIn.UpdatedAt = updated.UpdatedAt
+	if oldGroup != nil && groupAuthSnapshotFieldsChanged(oldGroup, updated) {
+		if err := enqueueAuthCacheInvalidationForGroup(ctx, txAwareSQLExecutor(ctx, r.sql, r.client), updated.ID); err != nil {
+			return err
+		}
+	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group update failed: group=%d err=%v", groupIn.ID, err)
 	}
 	return nil
 }
 
+// groupAuthSnapshotFieldsChanged 对应迁移 193 触发器的 IS NOT DISTINCT FROM 守卫：
+// 仅比较参与 API key 认证快照/调度准入的分组列。
+func groupAuthSnapshotFieldsChanged(oldGroup, newGroup *dbent.Group) bool {
+	return oldGroup.Status != newGroup.Status ||
+		oldGroup.IsExclusive != newGroup.IsExclusive ||
+		oldGroup.AllowImageGeneration != newGroup.AllowImageGeneration ||
+		oldGroup.Platform != newGroup.Platform ||
+		oldGroup.SubscriptionType != newGroup.SubscriptionType ||
+		oldGroup.RateMultiplier != newGroup.RateMultiplier ||
+		oldGroup.PeakRateEnabled != newGroup.PeakRateEnabled ||
+		oldGroup.PeakStart != newGroup.PeakStart ||
+		oldGroup.PeakEnd != newGroup.PeakEnd ||
+		oldGroup.PeakRateMultiplier != newGroup.PeakRateMultiplier ||
+		oldGroup.ProfitControlEnabled != newGroup.ProfitControlEnabled ||
+		oldGroup.ProfitMinMargin != newGroup.ProfitMinMargin ||
+		oldGroup.ProfitSafetyBuffer != newGroup.ProfitSafetyBuffer
+}
+
 func (r *groupRepository) Delete(ctx context.Context, id int64) error {
 	_, err := r.client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrGroupNotFound, nil)
+	}
+	// PG 触发器 trg_groups_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// 软删除（deleted_at 变化）失效分组下所有 key 的认证快照。
+	if err := enqueueAuthCacheInvalidationForGroup(ctx, txAwareSQLExecutor(ctx, r.sql, r.client), id); err != nil {
+		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
 		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group delete failed: group=%d err=%v", id, err)
@@ -750,11 +789,11 @@ func (r *groupRepository) ExistsByIDs(ctx context.Context, ids []int64) (map[int
 		return result, nil
 	}
 
-	rows, err := r.sql.QueryContext(ctx, `
+	rows, err := r.sql.QueryContext(ctx, fmt.Sprintf(`
 		SELECT id
 		FROM groups
-		WHERE id = ANY($1) AND deleted_at IS NULL
-	`, pq.Array(uniqueIDs))
+		WHERE id IN (%s) AND deleted_at IS NULL
+	`, inClause(1, len(uniqueIDs))), int64Args(uniqueIDs)...)
 	if err != nil {
 		return nil, err
 	}
@@ -781,8 +820,8 @@ func (r *groupRepository) GetAccountCount(ctx context.Context, groupID int64) (t
 			COUNT(*) FILTER (WHERE %s),
 			COUNT(*) FILTER (WHERE %s)
 		FROM account_groups ag JOIN accounts a ON a.id = ag.account_id
-		WHERE ag.group_id = $1`, groupAccountAvailableSQL, groupAccountTemporarilyLimitedSQL),
-		[]any{groupID}, &total, &active, &rateLimited)
+		WHERE ag.group_id = $1`, groupAccountAvailableSQL("$2"), groupAccountTemporarilyLimitedSQL("$2")),
+		[]any{groupID, time.Now()}, &total, &active, &rateLimited)
 	return
 }
 
@@ -820,9 +859,8 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 	}
 	// err 为 dbent.ErrTxStarted 时，复用当前 client 参与同一事务。
 
-	// Lock the group row to avoid concurrent writes while we cascade.
-	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	// SQLite 单写者串行化，无需 PG 的 FOR UPDATE 行锁。
+	rows, err := exec.QueryContext(ctx, "SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL", id)
 	if err != nil {
 		return nil, err
 	}
@@ -866,13 +904,40 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 		}
 
 		// 软删除订阅：设置 deleted_at 而非硬删除
-		if _, err := exec.ExecContext(ctx, "UPDATE user_subscriptions SET deleted_at = NOW() WHERE group_id = $1 AND deleted_at IS NULL", id); err != nil {
+		if _, err := exec.ExecContext(ctx, "UPDATE user_subscriptions SET deleted_at = $2 WHERE group_id = $1 AND deleted_at IS NULL", id, time.Now()); err != nil {
 			return nil, err
 		}
 	}
 
 	// 2. Remove the group id from user_allowed_groups join table.
 	// Legacy users.allowed_groups 列已弃用，不再同步。
+	// PG 触发器（迁移 184）：逐行 DELETE 时若分组 is_exclusive，失效该 (user, group) 的 key。
+	if groupSvc.IsExclusive {
+		memberRows, qErr := exec.QueryContext(ctx, "SELECT user_id FROM user_allowed_groups WHERE group_id = $1", id)
+		if qErr != nil {
+			return nil, qErr
+		}
+		var memberUserIDs []int64
+		for memberRows.Next() {
+			var userID int64
+			if scanErr := memberRows.Scan(&userID); scanErr != nil {
+				_ = memberRows.Close()
+				return nil, scanErr
+			}
+			memberUserIDs = append(memberUserIDs, userID)
+		}
+		if err := memberRows.Close(); err != nil {
+			return nil, err
+		}
+		if err := memberRows.Err(); err != nil {
+			return nil, err
+		}
+		for _, userID := range memberUserIDs {
+			if err := enqueueAuthCacheInvalidationForUserGroup(ctx, exec, userID, id); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if _, err := exec.ExecContext(ctx, "DELETE FROM user_allowed_groups WHERE group_id = $1", id); err != nil {
 		return nil, err
 	}
@@ -883,12 +948,16 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 	}
 
 	// 4. Soft-delete composite model routes owned by this group.
-	if _, err := exec.ExecContext(ctx, "UPDATE composite_model_routes SET deleted_at = NOW() WHERE group_id = $1 AND deleted_at IS NULL", id); err != nil {
+	if _, err := exec.ExecContext(ctx, "UPDATE composite_model_routes SET deleted_at = $2 WHERE group_id = $1 AND deleted_at IS NULL", id, time.Now()); err != nil {
 		return nil, err
 	}
 
 	// 5. Soft-delete group itself.
 	if _, err := txClient.Group.Delete().Where(group.IDEQ(id)).Exec(ctx); err != nil {
+		return nil, err
+	}
+	// PG 触发器 trg_groups_auth_cache_invalidation（迁移 184）：deleted_at 变化失效分组下所有 key。
+	if err := enqueueAuthCacheInvalidationForGroup(ctx, exec, id); err != nil {
 		return nil, err
 	}
 
@@ -912,25 +981,37 @@ type groupAccountCounts struct {
 
 const (
 	// 分组页的"可用"账号数必须与账号仓储的 ListSchedulableByGroupID 过滤口径一致。
-	groupAccountAvailableSQL = `a.deleted_at IS NULL
+	// 时间比较列由 Go 侧写入（ent time.Time 文本格式），NOW() 改为占位符参数，
+	// 由调用方以相同格式的 time.Now() 绑定。
+	groupAccountAvailableSQLBody = `a.deleted_at IS NULL
 				AND a.status = 'active'
 				AND a.schedulable = true
-				AND (a.expires_at IS NULL OR a.expires_at > NOW() OR a.auto_pause_on_expired = FALSE)
-				AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
-				AND (a.overload_until IS NULL OR a.overload_until <= NOW())
-				AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())`
+				AND (a.expires_at IS NULL OR a.expires_at > %[1]s OR a.auto_pause_on_expired = FALSE)
+				AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= %[1]s)
+				AND (a.overload_until IS NULL OR a.overload_until <= %[1]s)
+				AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= %[1]s)`
 
 	// 这里沿用历史字段名 RateLimitedAccountCount，但统计的是会让账号暂时退出调度的时间窗口。
-	groupAccountTemporarilyLimitedSQL = `a.deleted_at IS NULL
+	groupAccountTemporarilyLimitedSQLBody = `a.deleted_at IS NULL
 				AND a.status = 'active'
 				AND a.schedulable = true
-				AND (a.expires_at IS NULL OR a.expires_at > NOW() OR a.auto_pause_on_expired = FALSE)
+				AND (a.expires_at IS NULL OR a.expires_at > %[1]s OR a.auto_pause_on_expired = FALSE)
 				AND (
-					a.rate_limit_reset_at > NOW() OR
-					a.overload_until > NOW() OR
-					a.temp_unschedulable_until > NOW()
+					a.rate_limit_reset_at > %[1]s OR
+					a.overload_until > %[1]s OR
+					a.temp_unschedulable_until > %[1]s
 				)`
 )
+
+// groupAccountAvailableSQL / groupAccountTemporarilyLimitedSQL 渲染条件片段，
+// nowPlaceholder 形如 "$2"。
+func groupAccountAvailableSQL(nowPlaceholder string) string {
+	return fmt.Sprintf(groupAccountAvailableSQLBody, nowPlaceholder)
+}
+
+func groupAccountTemporarilyLimitedSQL(nowPlaceholder string) string {
+	return fmt.Sprintf(groupAccountTemporarilyLimitedSQLBody, nowPlaceholder)
+}
 
 func (r *groupRepository) loadAccountCounts(ctx context.Context, groupIDs []int64) (counts map[int64]groupAccountCounts, err error) {
 	counts = make(map[int64]groupAccountCounts, len(groupIDs))
@@ -938,6 +1019,9 @@ func (r *groupRepository) loadAccountCounts(ctx context.Context, groupIDs []int6
 		return counts, nil
 	}
 
+	args := int64Args(groupIDs)
+	nowPlaceholder := "$" + itoa(len(args)+1)
+	args = append(args, time.Now())
 	rows, err := r.sql.QueryContext(
 		ctx,
 		fmt.Sprintf(`SELECT ag.group_id,
@@ -946,9 +1030,9 @@ func (r *groupRepository) loadAccountCounts(ctx context.Context, groupIDs []int6
 			COUNT(*) FILTER (WHERE %s) AS rate_limited
 		FROM account_groups ag
 		JOIN accounts a ON a.id = ag.account_id
-		WHERE ag.group_id = ANY($1)
-		GROUP BY ag.group_id`, groupAccountAvailableSQL, groupAccountTemporarilyLimitedSQL),
-		pq.Array(groupIDs),
+		WHERE ag.group_id IN (%s)
+		GROUP BY ag.group_id`, groupAccountAvailableSQL(nowPlaceholder), groupAccountTemporarilyLimitedSQL(nowPlaceholder), inClause(1, len(groupIDs))),
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -983,8 +1067,8 @@ func (r *groupRepository) GetAccountIDsByGroupIDs(ctx context.Context, groupIDs 
 
 	rows, err := r.sql.QueryContext(
 		ctx,
-		"SELECT DISTINCT account_id FROM account_groups WHERE group_id = ANY($1) ORDER BY account_id",
-		pq.Array(groupIDs),
+		fmt.Sprintf("SELECT DISTINCT account_id FROM account_groups WHERE group_id IN (%s) ORDER BY account_id", inClause(1, len(groupIDs))),
+		int64Args(groupIDs)...,
 	)
 	if err != nil {
 		return nil, err
@@ -1013,13 +1097,21 @@ func (r *groupRepository) BindAccountsToGroup(ctx context.Context, groupID int64
 	}
 
 	// 使用 INSERT ... ON CONFLICT DO NOTHING 忽略已存在的绑定
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO account_groups (account_id, group_id, priority, created_at) VALUES ")
+	args := make([]any, 0, len(accountIDs)*3)
+	for i, accountID := range accountIDs {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		base := i*3 + 1
+		fmt.Fprintf(&sb, "($%d, $%d, 50, $%d)", base, base+1, base+2)
+		args = append(args, accountID, groupID, time.Now())
+	}
 	_, err := r.sql.ExecContext(
 		ctx,
-		`INSERT INTO account_groups (account_id, group_id, priority, created_at)
-		 SELECT unnest($1::bigint[]), $2, 50, NOW()
-		 ON CONFLICT (account_id, group_id) DO NOTHING`,
-		pq.Array(accountIDs),
-		groupID,
+		sb.String()+` ON CONFLICT (account_id, group_id) DO NOTHING`,
+		args...,
 	)
 	if err != nil {
 		return err
@@ -1060,8 +1152,8 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 	if err := scanSingleRow(
 		ctx,
 		r.sql,
-		`SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL AND id = ANY($1)`,
-		[]any{pq.Array(groupIDs)},
+		fmt.Sprintf(`SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL AND id IN (%s)`, inClause(1, len(groupIDs))),
+		int64Args(groupIDs),
 		&existingCount,
 	); err != nil {
 		return err
@@ -1070,7 +1162,7 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 		return service.ErrGroupNotFound
 	}
 
-	args := make([]any, 0, len(groupIDs)*2+1)
+	args := make([]any, 0, len(groupIDs)*2)
 	caseClauses := make([]string, 0, len(groupIDs))
 	placeholder := 1
 	for _, id := range groupIDs {
@@ -1078,7 +1170,7 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 		args = append(args, id, sortOrderByID[id])
 		placeholder += 2
 	}
-	args = append(args, pq.Array(groupIDs))
+	args = append(args, int64Args(groupIDs)...)
 
 	query := fmt.Sprintf(`
 		UPDATE groups
@@ -1086,8 +1178,8 @@ func (r *groupRepository) UpdateSortOrders(ctx context.Context, updates []servic
 			%s
 			ELSE sort_order
 		END
-		WHERE deleted_at IS NULL AND id = ANY($%d)
-	`, strings.Join(caseClauses, "\n\t\t\t"), placeholder)
+		WHERE deleted_at IS NULL AND id IN (%s)
+	`, strings.Join(caseClauses, "\n\t\t\t"), inClause(placeholder, len(groupIDs)))
 
 	result, err := r.sql.ExecContext(ctx, query, args...)
 	if err != nil {

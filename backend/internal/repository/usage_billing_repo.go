@@ -3,11 +3,14 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -213,20 +216,23 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 }
 
 func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscriptionID int64, costUSD float64) error {
+	// PG 原版为 UPDATE ... FROM groups g；SQLite 改写为 EXISTS 相关子查询，语义一致。
 	const updateSQL = `
-		UPDATE user_subscriptions us
+		UPDATE user_subscriptions
 		SET
-			daily_usage_usd = us.daily_usage_usd + $1,
-			weekly_usage_usd = us.weekly_usage_usd + $1,
-			monthly_usage_usd = us.monthly_usage_usd + $1,
-			updated_at = NOW()
-		FROM groups g
-		WHERE us.id = $2
-			AND us.deleted_at IS NULL
-			AND us.group_id = g.id
-			AND g.deleted_at IS NULL
+			daily_usage_usd = daily_usage_usd + $1,
+			weekly_usage_usd = weekly_usage_usd + $1,
+			monthly_usage_usd = monthly_usage_usd + $1,
+			updated_at = $3
+		WHERE id = $2
+			AND deleted_at IS NULL
+			AND EXISTS (
+				SELECT 1 FROM groups g
+				WHERE g.id = user_subscriptions.group_id
+					AND g.deleted_at IS NULL
+			)
 	`
-	res, err := tx.ExecContext(ctx, updateSQL, costUSD, subscriptionID)
+	res, err := tx.ExecContext(ctx, updateSQL, costUSD, subscriptionID, time.Now())
 	if err != nil {
 		return err
 	}
@@ -241,14 +247,15 @@ func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscrip
 }
 
 func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, amount float64) (float64, bool, error) {
+	now := time.Now()
 	var newBalance float64
 	err := tx.QueryRowContext(ctx, `
 		UPDATE users
 		SET balance = balance - $1,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL AND balance >= $1
 		RETURNING balance
-	`, amount, userID).Scan(&newBalance)
+	`, amount, userID, now).Scan(&newBalance)
 	if err == nil {
 		return newBalance, true, nil
 	}
@@ -259,10 +266,10 @@ func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, am
 	err = tx.QueryRowContext(ctx, `
 		UPDATE users
 		SET balance = balance - $1,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL
 		RETURNING balance
-	`, amount, userID).Scan(&newBalance)
+	`, amount, userID, now).Scan(&newBalance)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, service.ErrUserNotFound
 	}
@@ -281,10 +288,10 @@ func reserveUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *
 		UPDATE users
 		SET balance = balance - $1,
 			frozen_balance = COALESCE(frozen_balance, 0) + $1,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL AND balance >= $1
 		RETURNING balance, frozen_balance
-	`, cmd.HoldAmount, cmd.UserID).Scan(&balance, &frozen)
+	`, cmd.HoldAmount, cmd.UserID, time.Now()).Scan(&balance, &frozen)
 	if err == nil {
 		return &service.BatchImageBalanceHoldResult{NewBalance: &balance, FrozenBalance: &frozen}, nil
 	}
@@ -313,10 +320,10 @@ func captureUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *
 				+ CASE WHEN $1 > $2 THEN $1 - $2 ELSE 0 END
 				- CASE WHEN $2 > $1 THEN $2 - $1 ELSE 0 END,
 			frozen_balance = COALESCE(frozen_balance, 0) - $1,
-			updated_at = NOW()
+			updated_at = $4
 		WHERE id = $3 AND deleted_at IS NULL AND COALESCE(frozen_balance, 0) >= $1
 		RETURNING balance, frozen_balance
-	`, cmd.HoldAmount, cmd.ActualAmount, cmd.UserID).Scan(&balance, &frozen)
+	`, cmd.HoldAmount, cmd.ActualAmount, cmd.UserID, time.Now()).Scan(&balance, &frozen)
 	if err == nil {
 		return &service.BatchImageBalanceHoldResult{NewBalance: &balance, FrozenBalance: &frozen}, nil
 	}
@@ -350,10 +357,10 @@ func releaseUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *
 		UPDATE users
 		SET balance = balance + $1,
 			frozen_balance = COALESCE(frozen_balance, 0) - $1,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL AND COALESCE(frozen_balance, 0) >= $1
 		RETURNING balance, frozen_balance
-	`, cmd.HoldAmount, cmd.UserID).Scan(&balance, &frozen)
+	`, cmd.HoldAmount, cmd.UserID, time.Now()).Scan(&balance, &frozen)
 	if err == nil {
 		return &service.BatchImageBalanceHoldResult{NewBalance: &balance, FrozenBalance: &frozen}, nil
 	}
@@ -426,10 +433,10 @@ func incrementUsageBillingAPIKeyQuota(ctx context.Context, tx *sql.Tx, apiKeyID 
 				THEN $4
 				ELSE status
 			END,
-			updated_at = NOW()
+			updated_at = $5
 		WHERE id = $2 AND deleted_at IS NULL
 		RETURNING quota > 0 AND quota_used >= quota AND quota_used - $1 < quota
-	`, amount, apiKeyID, service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).Scan(&exhausted)
+	`, amount, apiKeyID, service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted, time.Now()).Scan(&exhausted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, service.ErrAPIKeyNotFound
 	}
@@ -440,17 +447,26 @@ func incrementUsageBillingAPIKeyQuota(ctx context.Context, tx *sql.Tx, apiKeyID 
 }
 
 func incrementUsageBillingAPIKeyRateLimit(ctx context.Context, tx *sql.Tx, apiKeyID int64, cost float64) error {
+	// PG 原版用 window_*_start + INTERVAL '...' <= NOW() 与 date_trunc('day', NOW())；
+	// SQLite 无 INTERVAL/date_trunc，且 DATETIME 列存的是 RFC3339 文本（SQLite 时间函数
+	// 无法解析纳秒小数秒），改为 Go 侧预计算阈值后做文本比较（同一本地时区偏移下
+	// RFC3339 文本序即时间序）。
+	now := time.Now()
+	expired5h := now.Add(-5 * time.Hour)
+	expired1d := now.Add(-24 * time.Hour)
+	expired7d := now.Add(-7 * 24 * time.Hour)
+	dayStart := timezone.StartOfDay(now)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE api_keys SET
-			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start + INTERVAL '5 hours' <= NOW() THEN $1 ELSE usage_5h + $1 END,
-			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start + INTERVAL '24 hours' <= NOW() THEN $1 ELSE usage_1d + $1 END,
-			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start + INTERVAL '7 days' <= NOW() THEN $1 ELSE usage_7d + $1 END,
-			window_5h_start = CASE WHEN window_5h_start IS NULL OR window_5h_start + INTERVAL '5 hours' <= NOW() THEN NOW() ELSE window_5h_start END,
-			window_1d_start = CASE WHEN window_1d_start IS NULL OR window_1d_start + INTERVAL '24 hours' <= NOW() THEN date_trunc('day', NOW()) ELSE window_1d_start END,
-			window_7d_start = CASE WHEN window_7d_start IS NULL OR window_7d_start + INTERVAL '7 days' <= NOW() THEN date_trunc('day', NOW()) ELSE window_7d_start END,
-			updated_at = NOW()
+			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start <= $3 THEN $1 ELSE usage_5h + $1 END,
+			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start <= $4 THEN $1 ELSE usage_1d + $1 END,
+			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start <= $5 THEN $1 ELSE usage_7d + $1 END,
+			window_5h_start = CASE WHEN window_5h_start IS NULL OR window_5h_start <= $3 THEN $6 ELSE window_5h_start END,
+			window_1d_start = CASE WHEN window_1d_start IS NULL OR window_1d_start <= $4 THEN $7 ELSE window_1d_start END,
+			window_7d_start = CASE WHEN window_7d_start IS NULL OR window_7d_start <= $5 THEN $7 ELSE window_7d_start END,
+			updated_at = $6
 		WHERE id = $2 AND deleted_at IS NULL
-	`, cost, apiKeyID)
+	`, cost, apiKeyID, expired5h, expired1d, expired7d, now, dayStart)
 	if err != nil {
 		return err
 	}
@@ -465,80 +481,60 @@ func incrementUsageBillingAPIKeyRateLimit(ctx context.Context, tx *sql.Tx, apiKe
 }
 
 func incrementUsageBillingAccountQuota(ctx context.Context, tx *sql.Tx, accountID int64, amount float64) (*service.AccountQuotaState, error) {
-	rows, err := tx.QueryContext(ctx,
-		`UPDATE accounts SET extra = (
-			COALESCE(extra, '{}'::jsonb)
-			|| jsonb_build_object('quota_used', COALESCE((extra->>'quota_used')::numeric, 0) + $1)
-			|| CASE WHEN COALESCE((extra->>'quota_daily_limit')::numeric, 0) > 0 THEN
-				jsonb_build_object(
-					'quota_daily_used',
-					CASE WHEN `+dailyExpiredExpr+`
-					THEN $1
-					ELSE COALESCE((extra->>'quota_daily_used')::numeric, 0) + $1 END,
-					'quota_daily_start',
-					CASE WHEN `+dailyExpiredExpr+`
-					THEN `+nowUTC+`
-					ELSE COALESCE(extra->>'quota_daily_start', `+nowUTC+`) END
-				)
-				|| CASE WHEN `+dailyExpiredExpr+` AND `+nextDailyResetAtExpr+` IS NOT NULL
-				   THEN jsonb_build_object('quota_daily_reset_at', `+nextDailyResetAtExpr+`)
-				   ELSE '{}'::jsonb END
-			ELSE '{}'::jsonb END
-			|| CASE WHEN COALESCE((extra->>'quota_weekly_limit')::numeric, 0) > 0 THEN
-				jsonb_build_object(
-					'quota_weekly_used',
-					CASE WHEN `+weeklyExpiredExpr+`
-					THEN $1
-					ELSE COALESCE((extra->>'quota_weekly_used')::numeric, 0) + $1 END,
-					'quota_weekly_start',
-					CASE WHEN `+weeklyExpiredExpr+`
-					THEN `+nowUTC+`
-					ELSE COALESCE(extra->>'quota_weekly_start', `+nowUTC+`) END
-				)
-				|| CASE WHEN `+weeklyExpiredExpr+` AND `+nextWeeklyResetAtExpr+` IS NOT NULL
-				   THEN jsonb_build_object('quota_weekly_reset_at', `+nextWeeklyResetAtExpr+`)
-				   ELSE '{}'::jsonb END
-			ELSE '{}'::jsonb END
-		), updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL
-		RETURNING
-			COALESCE((extra->>'quota_used')::numeric, 0),
-			COALESCE((extra->>'quota_limit')::numeric, 0),
-			COALESCE((extra->>'quota_daily_used')::numeric, 0),
-			COALESCE((extra->>'quota_daily_limit')::numeric, 0),
-			COALESCE((extra->>'quota_weekly_used')::numeric, 0),
-			COALESCE((extra->>'quota_weekly_limit')::numeric, 0)`,
-		amount, accountID)
+	// SQLite 移植说明：PG 版在单条 UPDATE 内用 jsonb 合并链（`||` + jsonb_build_object）
+	// 配合 interval/date_trunc/AT TIME ZONE 表达式完成周期重置；SQLite 无 IANA 时区库，
+	// 改为事务内读取 extra → Go 计算 → 写回，复用 account_repo.go 的
+	// applyAccountQuotaIncrement（与 IncrementQuotaUsed 同一实现，MaxOpenConns=1 下
+	// 事务独占连接，读写之间不会被插队，与单语句原子性等价）。
+	var extraRaw sql.NullString
+	err := tx.QueryRowContext(ctx,
+		`SELECT extra FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+		accountID).Scan(&extraRaw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrAccountNotFound
+		}
+		return nil, err
+	}
+	extra := map[string]any{}
+	if extraRaw.Valid && strings.TrimSpace(extraRaw.String) != "" {
+		if err := json.Unmarshal([]byte(extraRaw.String), &extra); err != nil {
+			return nil, err
+		}
+	}
+
+	now := time.Now()
+	if _, _, err := applyAccountQuotaIncrement(extra, amount, now); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(extra)
 	if err != nil {
 		return nil, err
 	}
-
-	var state service.AccountQuotaState
-	if rows.Next() {
-		if err := rows.Scan(
-			&state.TotalUsed, &state.TotalLimit,
-			&state.DailyUsed, &state.DailyLimit,
-			&state.WeeklyUsed, &state.WeeklyLimit,
-		); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-	} else {
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		_ = rows.Close()
-		return nil, service.ErrAccountNotFound
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE accounts SET extra = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		string(encoded), now, accountID); err != nil {
 		return nil, err
 	}
-	// 必须在执行下一条 SQL 前显式关闭 rows：pq 驱动在同一连接上
-	// 不允许前一条查询的结果集未耗尽时启动新查询，否则会返回
-	// "unexpected Parse response" 错误。
-	if err := rows.Close(); err != nil {
+
+	// 回读递增后的额度状态（等价 PG 版 UPDATE ... RETURNING 的新值）。
+	var state service.AccountQuotaState
+	if state.TotalUsed, err = quotaExtraNumber(extra, "quota_used"); err != nil {
+		return nil, err
+	}
+	if state.TotalLimit, err = quotaExtraNumber(extra, "quota_limit"); err != nil {
+		return nil, err
+	}
+	if state.DailyUsed, err = quotaExtraNumber(extra, "quota_daily_used"); err != nil {
+		return nil, err
+	}
+	if state.DailyLimit, err = quotaExtraNumber(extra, "quota_daily_limit"); err != nil {
+		return nil, err
+	}
+	if state.WeeklyUsed, err = quotaExtraNumber(extra, "quota_weekly_used"); err != nil {
+		return nil, err
+	}
+	if state.WeeklyLimit, err = quotaExtraNumber(extra, "quota_weekly_limit"); err != nil {
 		return nil, err
 	}
 	// 任意维度额度在本次递增中从"未超"跨越到"已超"时，必须刷新调度快照，

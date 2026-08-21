@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -186,26 +185,18 @@ func TestIsUniqueViolation(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "unique violation code 23505",
-			err:  &pq.Error{Code: "23505"},
+			name: "sqlite unique constraint message",
+			err:  errors.New("UNIQUE constraint failed: channels.name"),
 			want: true,
 		},
 		{
-			name: "different pq error code",
-			err:  &pq.Error{Code: "23503"},
-			want: false,
+			name: "duplicate key message",
+			err:  errors.New("duplicate key value violates unique constraint"),
+			want: true,
 		},
 		{
-			name: "non-pq error",
+			name: "non-constraint error",
 			err:  errors.New("some generic error"),
-			want: false,
-		},
-		{
-			name: "typed nil pq.Error",
-			err: func() error {
-				var pqErr *pq.Error
-				return pqErr
-			}(),
 			want: false,
 		},
 		{
@@ -214,8 +205,8 @@ func TestIsUniqueViolation(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "wrapped pq error with 23505",
-			err:  fmt.Errorf("wrapped: %w", &pq.Error{Code: "23505"}),
+			name: "wrapped unique constraint message",
+			err:  fmt.Errorf("wrapped: %w", errors.New("UNIQUE constraint failed: channels.name")),
 			want: true,
 		},
 	}

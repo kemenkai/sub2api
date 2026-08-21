@@ -11,18 +11,19 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const stickySessionPrefix = "sticky_session:"
 const liveCallPrefix = "live:call:"
 
 type gatewayCache struct {
-	rdb *redis.Client
+	store *memoryStore
+	// live-call 记录的 HASH 数据（进程内，替代原 Redis HASH）
+	hashes *ttlHashStore
 }
 
-func NewGatewayCache(rdb *redis.Client) service.GatewayCache {
-	return &gatewayCache{rdb: rdb}
+func NewGatewayCache(store *memoryStore) service.GatewayCache {
+	return &gatewayCache{store: store, hashes: newTTLHashStore()}
 }
 
 // buildSessionKey 构建 session key，包含 groupID 实现分组隔离
@@ -33,24 +34,29 @@ func buildSessionKey(groupID int64, sessionHash string) string {
 
 func (c *gatewayCache) GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error) {
 	key := buildSessionKey(groupID, sessionHash)
-	accountID, err := c.rdb.Get(ctx, key).Int64()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return 0, service.ErrStickySessionNotFound
-		}
-		return 0, err
+	val, found := c.store.Get(key)
+	if !found {
+		return 0, service.ErrStickySessionNotFound
 	}
-	return accountID, nil
+	return strconv.ParseInt(val, 10, 64)
 }
 
 func (c *gatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Set(ctx, key, accountID, ttl).Err()
+	c.store.Set(key, strconv.FormatInt(accountID, 10), ttl)
+	return nil
 }
 
 func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Expire(ctx, key, ttl).Err()
+	// 对应原 EXPIRE：key 不存在时为 no-op（不报错）。
+	// 单进程下 Get+Set 与 EXPIRE 等价（无并发写竞态的实际场景）。
+	val, found := c.store.Get(key)
+	if !found {
+		return nil
+	}
+	c.store.Set(key, val, ttl)
+	return nil
 }
 
 // DeleteSessionAccountID 删除粘性会话与账号的绑定关系。
@@ -62,7 +68,8 @@ func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, ses
 // or unschedulable), allowing subsequent requests to select a new available account.
 func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error {
 	key := buildSessionKey(groupID, sessionHash)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 const (
@@ -71,7 +78,7 @@ const (
 )
 
 func (c *gatewayCache) SetGrokVideoPendingBilling(ctx context.Context, key string, payload []byte, ttl time.Duration) error {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return errors.New("gateway cache unavailable")
 	}
 	key = strings.TrimSpace(key)
@@ -81,29 +88,27 @@ func (c *gatewayCache) SetGrokVideoPendingBilling(ctx context.Context, key strin
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	return c.rdb.Set(ctx, grokVideoPendingBillingPrefix+key, payload, ttl).Err()
+	c.store.Set(grokVideoPendingBillingPrefix+key, string(payload), ttl)
+	return nil
 }
 
 func (c *gatewayCache) GetGrokVideoPendingBilling(ctx context.Context, key string) ([]byte, error) {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return nil, errors.New("gateway cache unavailable")
 	}
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, errors.New("invalid grok video pending billing key")
 	}
-	val, err := c.rdb.Get(ctx, grokVideoPendingBillingPrefix+key).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, nil
-		}
-		return nil, err
+	val, found := c.store.Get(grokVideoPendingBillingPrefix + key)
+	if !found {
+		return nil, nil
 	}
-	return val, nil
+	return []byte(val), nil
 }
 
 func (c *gatewayCache) ClaimGrokVideoBilled(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return false, errors.New("gateway cache unavailable")
 	}
 	key = strings.TrimSpace(key)
@@ -113,18 +118,20 @@ func (c *gatewayCache) ClaimGrokVideoBilled(ctx context.Context, key string, ttl
 	if ttl <= 0 {
 		ttl = 48 * time.Hour
 	}
-	return c.rdb.SetNX(ctx, grokVideoBilledPrefix+key, "1", ttl).Result()
+	// 一次性消费声明：对应原 SET NX EX 语义
+	return c.store.SetNX(grokVideoBilledPrefix+key, "1", ttl), nil
 }
 
 func (c *gatewayCache) ReleaseGrokVideoBilled(ctx context.Context, key string) error {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return errors.New("gateway cache unavailable")
 	}
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return errors.New("invalid grok video billed key")
 	}
-	return c.rdb.Del(ctx, grokVideoBilledPrefix+key).Err()
+	c.store.Delete(grokVideoBilledPrefix + key)
+	return nil
 }
 
 // Compile-time assertion: gatewayCache must implement CyberSessionBlockStore.
@@ -140,7 +147,7 @@ const reasoningContentDefaultTTL = 7 * 24 * time.Hour
 // SetReasoningContent 按 reasoning item id 缓存 reasoning 全文。
 // itemID 或 content 为空时直接返回 nil（无可缓存内容，属正常情况而非错误）。
 func (c *gatewayCache) SetReasoningContent(ctx context.Context, itemID string, content string, ttl time.Duration) error {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return errors.New("gateway cache unavailable")
 	}
 	itemID = strings.TrimSpace(itemID)
@@ -150,25 +157,23 @@ func (c *gatewayCache) SetReasoningContent(ctx context.Context, itemID string, c
 	if ttl <= 0 {
 		ttl = reasoningContentDefaultTTL
 	}
-	return c.rdb.Set(ctx, reasoningContentPrefix+itemID, content, ttl).Err()
+	c.store.Set(reasoningContentPrefix+itemID, content, ttl)
+	return nil
 }
 
 // GetReasoningContent 返回缓存的 reasoning 全文；未命中返回
 // service.ErrReasoningContentNotFound。
 func (c *gatewayCache) GetReasoningContent(ctx context.Context, itemID string) (string, error) {
-	if c == nil || c.rdb == nil {
+	if c == nil || c.store == nil {
 		return "", errors.New("gateway cache unavailable")
 	}
 	itemID = strings.TrimSpace(itemID)
 	if itemID == "" {
 		return "", service.ErrReasoningContentNotFound
 	}
-	val, err := c.rdb.Get(ctx, reasoningContentPrefix+itemID).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return "", service.ErrReasoningContentNotFound
-		}
-		return "", err
+	val, found := c.store.Get(reasoningContentPrefix + itemID)
+	if !found {
+		return "", service.ErrReasoningContentNotFound
 	}
 	return val, nil
 }
@@ -178,59 +183,19 @@ const cyberSessionBlockPrefix = "cyber_session_block:"
 // SetCyberSessionBlocked 把被 cyber_policy 命中的会话写入屏蔽表（TTL 自动过期）。
 // 存储值 "1" 作为存在标记（IsCyberSessionBlocked 只检查 key 是否存在，不读值）。
 func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, key string, ttl time.Duration) error {
-	return c.rdb.Set(ctx, cyberSessionBlockPrefix+key, "1", ttl).Err()
+	c.store.Set(cyberSessionBlockPrefix+key, "1", ttl)
+	return nil
 }
 
 // IsCyberSessionBlocked 查询会话是否在屏蔽表中。
 func (c *gatewayCache) IsCyberSessionBlocked(ctx context.Context, key string) (bool, error) {
-	n, err := c.rdb.Exists(ctx, cyberSessionBlockPrefix+key).Result()
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	_, found := c.store.Get(cyberSessionBlockPrefix + key)
+	return found, nil
 }
 
-var claimLiveControllerScript = redis.NewScript(`
-	local key = KEYS[1]
-	local target = ARGV[1]
-	local owner = ARGV[2]
-	local current = redis.call('HGET', key, 'controller')
-	if current == false or current == 'closed' then
-		return 0
-	end
-	if target == 'observer' and current ~= 'pending' then
-		return 0
-	end
-	if target == 'proxy' and current ~= 'pending' and current ~= 'observer' and
-		(current ~= 'proxy' or redis.call('HGET', key, 'controller_owner') ~= owner) then
-		return 0
-	end
-	redis.call('HSET', key, 'controller', target, 'controller_owner', owner)
-	return 1
-`)
-
-var markLiveCallClosedScript = redis.NewScript(`
-	local key = KEYS[1]
-	if redis.call('EXISTS', key) == 0 then
-		return 0
-	end
-	if redis.call('HGET', key, 'controller') == 'closed' then
-		return 0
-	end
-	redis.call('HSET', key, 'controller', 'closed', 'controller_owner', '')
-	redis.call('EXPIRE', key, ARGV[1])
-	return 1
-`)
-
-var releaseLiveControllerScript = redis.NewScript(`
-	local key = KEYS[1]
-	if redis.call('HGET', key, 'controller') ~= 'proxy' or
-		redis.call('HGET', key, 'controller_owner') ~= ARGV[1] then
-		return 0
-	end
-	redis.call('HSET', key, 'controller', 'pending', 'controller_owner', '')
-	return 1
-`)
+// ============================================
+// live-call controller（3 个 Lua 脚本的单进程化）
+// ============================================
 
 func liveCallKey(callHash string) string {
 	return liveCallPrefix + callHash
@@ -245,17 +210,17 @@ func (c *gatewayCache) SaveLiveCall(ctx context.Context, record *service.LiveCal
 	if record == nil || record.CallHash == "" || record.CallID == "" {
 		return fmt.Errorf("invalid live call record")
 	}
-	values := map[string]any{
+	values := map[string]string{
 		"call_id":          record.CallID,
-		"account_id":       record.AccountID,
-		"api_key_id":       record.APIKeyID,
-		"user_id":          record.UserID,
-		"group_id":         record.GroupID,
-		"subscription_id":  record.SubscriptionID,
+		"account_id":       strconv.FormatInt(record.AccountID, 10),
+		"api_key_id":       strconv.FormatInt(record.APIKeyID, 10),
+		"user_id":          strconv.FormatInt(record.UserID, 10),
+		"group_id":         strconv.FormatInt(record.GroupID, 10),
+		"subscription_id":  strconv.FormatInt(record.SubscriptionID, 10),
 		"lease_id":         record.LeaseID,
 		"model":            record.Model,
-		"created_at":       record.CreatedAt.UnixMilli(),
-		"expires_at":       record.ExpiresAt.UnixMilli(),
+		"created_at":       strconv.FormatInt(record.CreatedAt.UnixMilli(), 10),
+		"expires_at":       strconv.FormatInt(record.ExpiresAt.UnixMilli(), 10),
 		"controller":       record.Controller,
 		"controller_owner": record.ControllerOwner,
 		"user_agent":       record.UserAgent,
@@ -264,19 +229,13 @@ func (c *gatewayCache) SaveLiveCall(ctx context.Context, record *service.LiveCal
 		"attestation":      record.AttestationCiphertext,
 	}
 	key := liveCallKey(record.CallHash)
-	pipe := c.rdb.TxPipeline()
-	pipe.HSet(ctx, key, values)
-	pipe.Expire(ctx, key, ttl)
-	_, err := pipe.Exec(ctx)
-	return err
+	c.hashes.setFields(key, values, ttl)
+	return nil
 }
 
 func (c *gatewayCache) GetLiveCall(ctx context.Context, callHash string) (*service.LiveCallRecord, error) {
-	values, err := c.rdb.HGetAll(ctx, liveCallKey(callHash)).Result()
-	if err != nil {
-		return nil, err
-	}
-	if len(values) == 0 {
+	values, found := c.hashes.getAll(liveCallKey(callHash))
+	if !found {
 		return nil, service.ErrLiveCallNotFound
 	}
 	parseInt := func(field string) int64 {
@@ -306,25 +265,64 @@ func (c *gatewayCache) GetLiveCall(ctx context.Context, callHash string) (*servi
 	}, nil
 }
 
+// ClaimLiveController 对应原 claimLiveControllerScript：
+//   - controller 字段缺失或已 closed → false
+//   - 目标 observer 仅允许从 pending 转换
+//   - 目标 proxy 允许从 pending/observer 转换，或同 owner 重复声明
+//   - 其他目标（未来扩展）不限制来源状态（与原 Lua 一致）
 func (c *gatewayCache) ClaimLiveController(ctx context.Context, callHash, controller, owner string) (bool, error) {
-	result, err := claimLiveControllerScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, controller, owner).Int()
-	return result == 1, err
+	claimed := c.hashes.mutate(liveCallKey(callHash), 0, func(fields map[string]string) bool {
+		current, ok := fields["controller"]
+		if !ok || current == service.LiveControllerClosed {
+			return false
+		}
+		if controller == service.LiveControllerObserver && current != service.LiveControllerPending {
+			return false
+		}
+		if controller == service.LiveControllerProxy &&
+			current != service.LiveControllerPending && current != service.LiveControllerObserver &&
+			(current != service.LiveControllerProxy || fields["controller_owner"] != owner) {
+			return false
+		}
+		fields["controller"] = controller
+		fields["controller_owner"] = owner
+		return true
+	})
+	return claimed, nil
 }
 
 func (c *gatewayCache) GetLiveController(ctx context.Context, callHash string) (string, error) {
-	value, err := c.rdb.HGet(ctx, liveCallKey(callHash), "controller").Result()
-	if err == redis.Nil {
+	value, found := c.hashes.getField(liveCallKey(callHash), "controller")
+	if !found {
 		return "", service.ErrLiveCallNotFound
 	}
-	return value, err
+	return value, nil
 }
 
+// ReleaseLiveController 对应原 releaseLiveControllerScript：
+// 仅当当前为 proxy 且 owner 匹配时回到 pending。
 func (c *gatewayCache) ReleaseLiveController(ctx context.Context, callHash, owner string) (bool, error) {
-	result, err := releaseLiveControllerScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, owner).Int()
-	return result == 1, err
+	released := c.hashes.mutate(liveCallKey(callHash), 0, func(fields map[string]string) bool {
+		if fields["controller"] != service.LiveControllerProxy || fields["controller_owner"] != owner {
+			return false
+		}
+		fields["controller"] = service.LiveControllerPending
+		fields["controller_owner"] = ""
+		return true
+	})
+	return released, nil
 }
 
+// MarkLiveCallClosed 对应原 markLiveCallClosedScript：
+// 记录不存在或已 closed → false；否则标记 closed 并刷新 TTL（宽限期内保留记录供查询）。
 func (c *gatewayCache) MarkLiveCallClosed(ctx context.Context, callHash string, ttl time.Duration) (bool, error) {
-	result, err := markLiveCallClosedScript.Run(ctx, c.rdb, []string{liveCallKey(callHash)}, int64(ttl.Seconds())).Int()
-	return result == 1, err
+	closed := c.hashes.mutate(liveCallKey(callHash), ttl, func(fields map[string]string) bool {
+		if fields["controller"] == service.LiveControllerClosed {
+			return false
+		}
+		fields["controller"] = service.LiveControllerClosed
+		fields["controller_owner"] = ""
+		return true
+	})
+	return closed, nil
 }

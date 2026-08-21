@@ -121,6 +121,29 @@ func (UsageLog) Fields() []ent.Field {
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}),
 
+		// account_stats_cost: 预计算的账号统计成本（NULL = 使用默认公式），
+		// 来自原 PG 迁移 101（渠道账号统计定价规则）。
+		field.Float("account_stats_cost").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+
+		// 以下字段来自原 PG 迁移的 ALTER TABLE（运行时经原生 SQL 读写）：
+		// 图片计费明细（迁移 110 系）
+		field.Int("image_input_tokens").Default(0),
+		field.Float("image_input_cost").Default(0).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+		field.Int("image_output_tokens").Default(0),
+		field.Float("image_output_cost").Default(0).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
+		// 会话与端点追踪
+		field.String("session_id").MaxLen(255).Optional().Nillable(),
+		field.String("inbound_endpoint").MaxLen(128).Optional().Nillable(),
+		field.String("upstream_endpoint").MaxLen(128).Optional().Nillable(),
+		// OpenAI WS 模式与推理强度
+		field.Bool("openai_ws_mode").Default(false),
+		field.String("reasoning_effort").MaxLen(20).Optional().Nillable(),
+
 		// 其他字段
 		field.Int8("billing_type").
 			Default(0),

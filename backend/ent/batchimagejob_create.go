@@ -346,6 +346,20 @@ func (_c *BatchImageJobCreate) SetNillableRetryCount(v *int) *BatchImageJobCreat
 	return _c
 }
 
+// SetSessionID sets the "session_id" field.
+func (_c *BatchImageJobCreate) SetSessionID(v string) *BatchImageJobCreate {
+	_c.mutation.SetSessionID(v)
+	return _c
+}
+
+// SetNillableSessionID sets the "session_id" field if the given value is not nil.
+func (_c *BatchImageJobCreate) SetNillableSessionID(v *string) *BatchImageJobCreate {
+	if v != nil {
+		_c.SetSessionID(*v)
+	}
+	return _c
+}
+
 // SetVersion sets the "version" field.
 func (_c *BatchImageJobCreate) SetVersion(v int) *BatchImageJobCreate {
 	_c.mutation.SetVersion(v)
@@ -739,6 +753,11 @@ func (_c *BatchImageJobCreate) check() error {
 	if _, ok := _c.mutation.RetryCount(); !ok {
 		return &ValidationError{Name: "retry_count", err: errors.New(`ent: missing required field "BatchImageJob.retry_count"`)}
 	}
+	if v, ok := _c.mutation.SessionID(); ok {
+		if err := batchimagejob.SessionIDValidator(v); err != nil {
+			return &ValidationError{Name: "session_id", err: fmt.Errorf(`ent: validator failed for field "BatchImageJob.session_id": %w`, err)}
+		}
+	}
 	if _, ok := _c.mutation.Version(); !ok {
 		return &ValidationError{Name: "version", err: errors.New(`ent: missing required field "BatchImageJob.version"`)}
 	}
@@ -883,6 +902,10 @@ func (_c *BatchImageJobCreate) createSpec() (*BatchImageJob, *sqlgraph.CreateSpe
 	if value, ok := _c.mutation.RetryCount(); ok {
 		_spec.SetField(batchimagejob.FieldRetryCount, field.TypeInt, value)
 		_node.RetryCount = value
+	}
+	if value, ok := _c.mutation.SessionID(); ok {
+		_spec.SetField(batchimagejob.FieldSessionID, field.TypeString, value)
+		_node.SessionID = &value
 	}
 	if value, ok := _c.mutation.Version(); ok {
 		_spec.SetField(batchimagejob.FieldVersion, field.TypeInt, value)
@@ -1433,6 +1456,24 @@ func (u *BatchImageJobUpsert) UpdateRetryCount() *BatchImageJobUpsert {
 // AddRetryCount adds v to the "retry_count" field.
 func (u *BatchImageJobUpsert) AddRetryCount(v int) *BatchImageJobUpsert {
 	u.Add(batchimagejob.FieldRetryCount, v)
+	return u
+}
+
+// SetSessionID sets the "session_id" field.
+func (u *BatchImageJobUpsert) SetSessionID(v string) *BatchImageJobUpsert {
+	u.Set(batchimagejob.FieldSessionID, v)
+	return u
+}
+
+// UpdateSessionID sets the "session_id" field to the value that was provided on create.
+func (u *BatchImageJobUpsert) UpdateSessionID() *BatchImageJobUpsert {
+	u.SetExcluded(batchimagejob.FieldSessionID)
+	return u
+}
+
+// ClearSessionID clears the value of the "session_id" field.
+func (u *BatchImageJobUpsert) ClearSessionID() *BatchImageJobUpsert {
+	u.SetNull(batchimagejob.FieldSessionID)
 	return u
 }
 
@@ -2227,6 +2268,27 @@ func (u *BatchImageJobUpsertOne) AddRetryCount(v int) *BatchImageJobUpsertOne {
 func (u *BatchImageJobUpsertOne) UpdateRetryCount() *BatchImageJobUpsertOne {
 	return u.Update(func(s *BatchImageJobUpsert) {
 		s.UpdateRetryCount()
+	})
+}
+
+// SetSessionID sets the "session_id" field.
+func (u *BatchImageJobUpsertOne) SetSessionID(v string) *BatchImageJobUpsertOne {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.SetSessionID(v)
+	})
+}
+
+// UpdateSessionID sets the "session_id" field to the value that was provided on create.
+func (u *BatchImageJobUpsertOne) UpdateSessionID() *BatchImageJobUpsertOne {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.UpdateSessionID()
+	})
+}
+
+// ClearSessionID clears the value of the "session_id" field.
+func (u *BatchImageJobUpsertOne) ClearSessionID() *BatchImageJobUpsertOne {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.ClearSessionID()
 	})
 }
 
@@ -3225,6 +3287,27 @@ func (u *BatchImageJobUpsertBulk) AddRetryCount(v int) *BatchImageJobUpsertBulk 
 func (u *BatchImageJobUpsertBulk) UpdateRetryCount() *BatchImageJobUpsertBulk {
 	return u.Update(func(s *BatchImageJobUpsert) {
 		s.UpdateRetryCount()
+	})
+}
+
+// SetSessionID sets the "session_id" field.
+func (u *BatchImageJobUpsertBulk) SetSessionID(v string) *BatchImageJobUpsertBulk {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.SetSessionID(v)
+	})
+}
+
+// UpdateSessionID sets the "session_id" field to the value that was provided on create.
+func (u *BatchImageJobUpsertBulk) UpdateSessionID() *BatchImageJobUpsertBulk {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.UpdateSessionID()
+	})
+}
+
+// ClearSessionID clears the value of the "session_id" field.
+func (u *BatchImageJobUpsertBulk) ClearSessionID() *BatchImageJobUpsertBulk {
+	return u.Update(func(s *BatchImageJobUpsert) {
+		s.ClearSessionID()
 	})
 }
 

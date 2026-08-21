@@ -4,15 +4,16 @@ package repository
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+// 注：原文件通过 cache.rdb 直接读取 Redis 侧写键验证行为；进程内化后改为
+// 读取 schedulerAccountEntry 内部状态（同包测试），语义断言保持不变。
 
 func TestSchedulerCacheUpdateLastUsedUsesSideKeyWithoutRewritingPayloads(t *testing.T) {
 	ctx := context.Background()
@@ -41,22 +42,16 @@ func TestSchedulerCacheUpdateLastUsedUsesSideKeyWithoutRewritingPayloads(t *test
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
 
-	id := strconv.FormatInt(account.ID, 10)
-	fullBefore, err := cache.rdb.Get(ctx, schedulerAccountKey(id)).Bytes()
-	require.NoError(t, err)
-	metaBefore, err := cache.rdb.Get(ctx, schedulerAccountMetaKey(id)).Bytes()
-	require.NoError(t, err)
+	fullBefore := append([]byte(nil), cache.accounts[account.ID].full...)
+	metaBefore := append([]byte(nil), cache.accounts[account.ID].meta...)
 
 	latest := initial.Add(37 * time.Second)
 	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: latest}))
 
-	fullAfter, err := cache.rdb.Get(ctx, schedulerAccountKey(id)).Bytes()
-	require.NoError(t, err)
-	metaAfter, err := cache.rdb.Get(ctx, schedulerAccountMetaKey(id)).Bytes()
-	require.NoError(t, err)
-	require.Equal(t, fullBefore, fullAfter)
-	require.Equal(t, metaBefore, metaAfter)
-	require.Equal(t, strconv.FormatInt(latest.UnixMilli(), 10), cache.rdb.Get(ctx, schedulerLastUsedKey(id)).Val())
+	require.Equal(t, fullBefore, cache.accounts[account.ID].full)
+	require.Equal(t, metaBefore, cache.accounts[account.ID].meta)
+	require.True(t, cache.accounts[account.ID].hasLastUsed)
+	require.Equal(t, latest.UnixMilli(), cache.accounts[account.ID].lastUsedMillis)
 
 	cached, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
@@ -83,21 +78,19 @@ func TestSchedulerCacheLastUsedSideKeyIsMonotonicAndRequiresAccount(t *testing.T
 	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: newer}))
 	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: older}))
 
-	id := strconv.FormatInt(account.ID, 10)
-	require.Equal(t, strconv.FormatInt(newer.UnixMilli(), 10), cache.rdb.Get(ctx, schedulerLastUsedKey(id)).Val())
+	require.Equal(t, newer.UnixMilli(), cache.accounts[account.ID].lastUsedMillis)
 	cached, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
 	require.NotNil(t, cached)
 	require.Equal(t, newer, *cached.LastUsedAt)
 
+	// 账号缓存不存在时 last_used 不写入（对应原 Lua 的 EXISTS 守卫）
 	const missingID int64 = 9299
 	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{missingID: newer}))
-	_, err = cache.rdb.Get(ctx, schedulerLastUsedKey(strconv.FormatInt(missingID, 10))).Result()
-	require.ErrorIs(t, err, redis.Nil)
+	require.NotContains(t, cache.accounts, missingID)
 
 	require.NoError(t, cache.DeleteAccount(ctx, account.ID))
-	_, err = cache.rdb.Get(ctx, schedulerLastUsedKey(id)).Result()
-	require.ErrorIs(t, err, redis.Nil)
+	require.NotContains(t, cache.accounts, account.ID)
 }
 
 func TestSchedulerCacheLastUsedSideKeyFallsBackToNewerEmbeddedValue(t *testing.T) {
@@ -112,8 +105,9 @@ func TestSchedulerCacheLastUsedSideKeyFallsBackToNewerEmbeddedValue(t *testing.T
 	}
 	require.NoError(t, cache.SetAccount(ctx, &account))
 
-	id := strconv.FormatInt(account.ID, 10)
-	require.NoError(t, cache.rdb.Set(ctx, schedulerLastUsedKey(id), embedded.Add(-time.Hour).UnixMilli(), 0).Err())
+	// 手动写入更旧的侧写值：读取时应回落到内嵌的较新值
+	cache.accounts[account.ID].lastUsedMillis = embedded.Add(-time.Hour).UnixMilli()
+	cache.accounts[account.ID].hasLastUsed = true
 	cached, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
 	require.NotNil(t, cached)
@@ -145,8 +139,7 @@ func TestSchedulerCacheLastUsedSideKeySurvivesStaleAccountAndSnapshotWrites(t *t
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
 
-	id := strconv.FormatInt(account.ID, 10)
-	require.Equal(t, strconv.FormatInt(latest.UnixMilli(), 10), cache.rdb.Get(ctx, schedulerLastUsedKey(id)).Val())
+	require.Equal(t, latest.UnixMilli(), cache.accounts[account.ID].lastUsedMillis)
 	cached, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
 	require.NotNil(t, cached)
@@ -158,10 +151,11 @@ func TestSchedulerCacheLastUsedSideKeySurvivesStaleAccountAndSnapshotWrites(t *t
 	require.Equal(t, latest, *snapshot[0].LastUsedAt)
 }
 
-func TestSchedulerCacheUpdateLastUsedChunksLargeBatches(t *testing.T) {
+func TestSchedulerCacheUpdateLastUsedLargeBatch(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)
-	total := schedulerLastUsedUpdateChunkSize + 1
+	// 原用例验证 256/批 的 pipeline 分块；进程内实现无分块需求，保留大批量等价语义验证。
+	const total = 300
 	accounts := make([]service.Account, 0, total)
 	updates := make(map[int64]time.Time, total)
 	base := time.Now().UTC().Truncate(time.Millisecond)
@@ -177,7 +171,15 @@ func TestSchedulerCacheUpdateLastUsedChunksLargeBatches(t *testing.T) {
 	require.NoError(t, cache.UpdateLastUsed(ctx, updates))
 
 	for id, usedAt := range updates {
-		key := schedulerLastUsedKey(strconv.FormatInt(id, 10))
-		require.Equal(t, strconv.FormatInt(usedAt.UnixMilli(), 10), cache.rdb.Get(ctx, key).Val())
+		entry := cache.accounts[id]
+		require.NotNil(t, entry)
+		require.True(t, entry.hasLastUsed)
+		require.Equal(t, usedAt.UnixMilli(), entry.lastUsedMillis, "account %d", id)
 	}
+
+	// GetAccount 读取应应用侧写时间
+	cached, err := cache.GetAccount(ctx, 9300)
+	require.NoError(t, err)
+	require.NotNil(t, cached.LastUsedAt)
+	require.Equal(t, updates[9300].UnixMilli(), cached.LastUsedAt.UnixMilli())
 }

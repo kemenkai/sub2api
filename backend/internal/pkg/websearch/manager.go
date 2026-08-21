@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
-	"github.com/redis/go-redis/v9"
 )
 
 // ProviderConfig holds the configuration for a single search provider.
@@ -30,10 +29,10 @@ type ProviderConfig struct {
 	ExpiresAt    *int64 `json:"expires_at,omitempty"`    // optional expiration (unix seconds)
 }
 
-// Manager selects providers by quota-weighted load balancing and tracks quota via Redis.
+// Manager selects providers by quota-weighted load balancing and tracks quota in-process.
 type Manager struct {
 	configs []ProviderConfig
-	redis   *redis.Client
+	store   *quotaStore
 
 	clientMu    sync.Mutex
 	clientCache map[string]*http.Client
@@ -58,28 +57,96 @@ const (
 // Callers may use this to trigger account switching instead of direct fallback.
 var ErrProxyUnavailable = errors.New("websearch: proxy unavailable")
 
-// quotaIncrScript atomically increments the counter and sets TTL on first creation.
-var quotaIncrScript = redis.NewScript(`
-local val = redis.call('INCR', KEYS[1])
-if val == 1 then
-  redis.call('EXPIRE', KEYS[1], ARGV[1])
-else
-  local ttl = redis.call('TTL', KEYS[1])
-  if ttl == -1 then
-    redis.call('EXPIRE', KEYS[1], ARGV[1])
-  end
-end
-return val
-`)
+// quotaCounter 单个 provider 的配额计数（带月度重置到期时间）。
+type quotaCounter struct {
+	value    int64
+	expireAt time.Time
+}
 
-// NewManager creates a Manager with the given provider configs and Redis client.
+// quotaStore 进程内配额计数与代理不可用标记底座（替代原 Redis 实现）。
+// 所有复合操作在互斥锁下原子完成，与原 Lua INCR+EXPIRE 脚本语义等价。
+type quotaStore struct {
+	mu       sync.Mutex
+	counters map[string]*quotaCounter
+	flags    map[string]time.Time // key -> 过期时间
+}
+
+func newQuotaStore() *quotaStore {
+	return &quotaStore{
+		counters: make(map[string]*quotaCounter),
+		flags:    make(map[string]time.Time),
+	}
+}
+
+// incr 原子递增计数；key 不存在或已过期时重置为 1 并设置 TTL（固定窗口）。
+func (s *quotaStore) incr(key string, ttl time.Duration) int64 {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.counters[key]
+	if !ok || !now.Before(c.expireAt) {
+		c = &quotaCounter{expireAt: now.Add(ttl)}
+		s.counters[key] = c
+	}
+	c.value++
+	return c.value
+}
+
+// decr 原子递减计数（下限为 0）；key 不存在时静默忽略。
+func (s *quotaStore) decr(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.counters[key]; ok && c.value > 0 {
+		c.value--
+	}
+}
+
+func (s *quotaStore) get(key string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.counters[key]
+	if !ok || !time.Now().Before(c.expireAt) {
+		return 0
+	}
+	return c.value
+}
+
+func (s *quotaStore) del(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.counters, key)
+}
+
+// setFlag 写入带 TTL 的标记（代理不可用标记）。
+func (s *quotaStore) setFlag(key string, ttl time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flags[key] = time.Now().Add(ttl)
+}
+
+// hasFlag 检查标记是否存在且未过期。
+func (s *quotaStore) hasFlag(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.flags[key]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(exp) {
+		delete(s.flags, key)
+		return false
+	}
+	return true
+}
+
+// NewManager creates a Manager with the given provider configs and quota store.
 // Provider order is preserved as-is; selectByQuotaWeight handles load balancing.
-func NewManager(configs []ProviderConfig, redisClient *redis.Client) *Manager {
+func NewManager(configs []ProviderConfig, store *quotaStore) *Manager {
 	copied := make([]ProviderConfig, len(configs))
 	copy(copied, configs)
 	return &Manager{
 		configs:     copied,
-		redis:       redisClient,
+		store:       store,
 		clientCache: make(map[string]*http.Client),
 	}
 }
@@ -242,29 +309,22 @@ func (m *Manager) isProviderAvailable(cfg ProviderConfig) bool {
 // --- Proxy availability tracking ---
 
 // markProxyUnavailable marks the effective proxy as unavailable for proxyUnavailableTTL.
-func (m *Manager) markProxyUnavailable(ctx context.Context, cfg ProviderConfig, accountProxyURL string) {
+func (m *Manager) markProxyUnavailable(_ context.Context, cfg ProviderConfig, accountProxyURL string) {
 	proxyID := resolveProxyID(cfg, accountProxyURL)
-	if proxyID <= 0 || m.redis == nil {
+	if proxyID <= 0 || m.store == nil {
 		return
 	}
 	key := fmt.Sprintf(proxyUnavailableKey, proxyID)
-	if err := m.redis.Set(ctx, key, "1", proxyUnavailableTTL).Err(); err != nil {
-		slog.Warn("websearch: failed to mark proxy unavailable",
-			"proxy_id", proxyID, "error", err)
-	}
+	m.store.setFlag(key, proxyUnavailableTTL)
 }
 
 // isProxyAvailable checks whether a proxy is currently marked as unavailable.
-func (m *Manager) isProxyAvailable(ctx context.Context, proxyID int64) bool {
-	if m.redis == nil || proxyID <= 0 {
+func (m *Manager) isProxyAvailable(_ context.Context, proxyID int64) bool {
+	if m.store == nil || proxyID <= 0 {
 		return true
 	}
 	key := fmt.Sprintf(proxyUnavailableKey, proxyID)
-	val, err := m.redis.Get(ctx, key).Result()
-	if err != nil {
-		return true // Redis error → assume available
-	}
-	return val == ""
+	return !m.store.hasFlag(key)
 }
 
 // resolveProxyID determines the effective proxy ID for a provider+account combination.
@@ -308,27 +368,19 @@ func isProxyError(err error) bool {
 
 // --- Quota management ---
 
-func (m *Manager) tryReserveQuota(ctx context.Context, cfg ProviderConfig) (bool, bool) {
+func (m *Manager) tryReserveQuota(_ context.Context, cfg ProviderConfig) (bool, bool) {
 	if cfg.QuotaLimit <= 0 {
 		return true, false
 	}
-	if m.redis == nil {
-		slog.Warn("websearch: Redis unavailable, quota check skipped", "provider", cfg.Type)
+	if m.store == nil {
+		slog.Warn("websearch: quota store unavailable, quota check skipped", "provider", cfg.Type)
 		return true, false
 	}
 	key := quotaRedisKey(cfg.Type)
-	ttlSec := int(quotaTTLFromSubscription(cfg.SubscribedAt).Seconds())
-	newVal, err := quotaIncrScript.Run(ctx, m.redis, []string{key}, ttlSec).Int64()
-	if err != nil {
-		slog.Warn("websearch: quota Lua INCR failed, allowing request",
-			"provider", cfg.Type, "error", err)
-		return true, false
-	}
+	ttl := quotaTTLFromSubscription(cfg.SubscribedAt)
+	newVal := m.store.incr(key, ttl)
 	if newVal > cfg.QuotaLimit {
-		if decrErr := m.redis.Decr(ctx, key).Err(); decrErr != nil {
-			slog.Warn("websearch: quota over-limit DECR failed",
-				"provider", cfg.Type, "error", decrErr)
-		}
+		m.store.decr(key)
 		slog.Info("websearch: provider quota exhausted",
 			"provider", cfg.Type, "used", newVal, "limit", cfg.QuotaLimit)
 		return false, false
@@ -336,15 +388,11 @@ func (m *Manager) tryReserveQuota(ctx context.Context, cfg ProviderConfig) (bool
 	return true, true
 }
 
-func (m *Manager) rollbackQuota(ctx context.Context, cfg ProviderConfig) {
-	if cfg.QuotaLimit <= 0 || m.redis == nil {
+func (m *Manager) rollbackQuota(_ context.Context, cfg ProviderConfig) {
+	if cfg.QuotaLimit <= 0 || m.store == nil {
 		return
 	}
-	key := quotaRedisKey(cfg.Type)
-	if err := m.redis.Decr(ctx, key).Err(); err != nil {
-		slog.Warn("websearch: quota rollback DECR failed",
-			"provider", cfg.Type, "error", err)
-	}
+	m.store.decr(quotaRedisKey(cfg.Type))
 }
 
 // --- Search execution ---
@@ -425,16 +473,11 @@ func newHTTPClient(proxyURL string) (*http.Client, error) {
 }
 
 // GetUsage returns the current usage count for the given provider.
-func (m *Manager) GetUsage(ctx context.Context, providerType string) (int64, error) {
-	if m.redis == nil {
+func (m *Manager) GetUsage(_ context.Context, providerType string) (int64, error) {
+	if m.store == nil {
 		return 0, nil
 	}
-	key := quotaRedisKey(providerType)
-	val, err := m.redis.Get(ctx, key).Int64()
-	if err == redis.Nil {
-		return 0, nil
-	}
-	return val, err
+	return m.store.get(quotaRedisKey(providerType)), nil
 }
 
 // GetAllUsage returns usage for every configured provider.
@@ -447,13 +490,13 @@ func (m *Manager) GetAllUsage(ctx context.Context) map[string]int64 {
 	return result
 }
 
-// ResetUsage deletes the Redis quota key for the given provider, resetting usage to 0.
-func (m *Manager) ResetUsage(ctx context.Context, providerType string) error {
-	if m.redis == nil {
+// ResetUsage deletes the quota counter for the given provider, resetting usage to 0.
+func (m *Manager) ResetUsage(_ context.Context, providerType string) error {
+	if m.store == nil {
 		return nil
 	}
-	key := quotaRedisKey(providerType)
-	return m.redis.Del(ctx, key).Err()
+	m.store.del(quotaRedisKey(providerType))
+	return nil
 }
 
 // --- Provider factory ---
@@ -471,7 +514,7 @@ func (m *Manager) buildProvider(cfg ProviderConfig, client *http.Client) Provide
 	}
 }
 
-// --- Redis key helpers ---
+// --- Quota key helpers ---
 
 func quotaRedisKey(providerType string) string {
 	return quotaKeyPrefix + providerType
@@ -479,7 +522,7 @@ func quotaRedisKey(providerType string) string {
 
 // quotaTTLFromSubscription calculates the TTL for the quota counter based on
 // the provider's subscription start date. Quota resets monthly from that date.
-// When the Redis key expires naturally, the next INCR creates a fresh counter (lazy refresh).
+// When the counter expires naturally, the next increment creates a fresh counter (lazy refresh).
 func quotaTTLFromSubscription(subscribedAt *int64) time.Duration {
 	if subscribedAt == nil || *subscribedAt == 0 {
 		return defaultQuotaTTL

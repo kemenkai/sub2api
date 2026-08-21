@@ -10,7 +10,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitor"
 	"github.com/Wei-Shaw/sub2api/ent/channelmonitorrequesttemplate"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 // channelMonitorRequestTemplateRepository 实现 service.ChannelMonitorRequestTemplateRepository。
@@ -181,19 +180,26 @@ func (r *channelMonitorRequestTemplateRepository) applyToMonitorsWithClient(
 	if err != nil {
 		return 0, fmt.Errorf("marshal template headers: %w", err)
 	}
+	// json_patch($1, preserved) 等价于原 PG 的 $1::jsonb || CASE ... jsonb_build_object ...：
+	// 模板头整体覆盖，但保留行内用于幂等恢复的内部 operation ID 键。
+	keyPath := `$."` + service.ChannelMonitorDuplicateOperationIDMetadataKey + `"`
+	args := []any{string(templateHeadersJSON), service.ChannelMonitorDuplicateOperationIDMetadataKey, keyPath, id}
+	inList := opsAppendInt64s(&args, monitorIDs)
+	args = append(args, string(tpl.Provider), defaultAPIModeRepo(tpl.APIMode))
+	providerIdx := len(args) - 1
+	apiModeIdx := len(args)
 	result, err := client.ExecContext(ctx, `
 		UPDATE channel_monitors
-		SET extra_headers = $1::jsonb || CASE
-			WHEN COALESCE(extra_headers, '{}'::jsonb) ? ($2::text)
-			THEN jsonb_build_object($2::text, COALESCE(extra_headers, '{}'::jsonb) -> ($2::text))
-			ELSE '{}'::jsonb
-		END
-		WHERE template_id = $3
-		  AND id = ANY($4)
-		  AND provider = $5
-		  AND api_mode = $6
-	`, string(templateHeadersJSON), service.ChannelMonitorDuplicateOperationIDMetadataKey,
-		id, pq.Array(monitorIDs), string(tpl.Provider), defaultAPIModeRepo(tpl.APIMode))
+		SET extra_headers = json_patch($1, CASE
+			WHEN json_extract(COALESCE(extra_headers, '{}'), $3) IS NOT NULL
+			THEN json_object($2, json_extract(COALESCE(extra_headers, '{}'), $3))
+			ELSE '{}'
+		END)
+		WHERE template_id = $4
+		  AND id IN (`+inList+`)
+		  AND provider = $`+fmt.Sprint(providerIdx)+`
+		  AND api_mode = $`+fmt.Sprint(apiModeIdx)+`
+	`, args...)
 	if err != nil {
 		return 0, fmt.Errorf("apply template headers to monitors: %w", err)
 	}

@@ -120,30 +120,32 @@ func (r *usageCleanupRepository) ClaimNextPendingTask(ctx context.Context, stale
 	if staleRunningAfterSeconds <= 0 {
 		staleRunningAfterSeconds = 1800
 	}
+	// PG 原版为 CTE + FOR UPDATE SKIP LOCKED；SQLite 单写者串行化，无需行锁，
+	// 改写为短事务语义的 UPDATE ... WHERE id = (SELECT ... LIMIT 1) ... RETURNING。
+	// 过期判断（started_at < NOW() - N 秒）改为 Go 侧预计算阈值（RFC3339 文本比较）。
+	now := time.Now()
+	staleBefore := now.Add(-time.Duration(staleRunningAfterSeconds) * time.Second)
 	query := `
-		WITH next AS (
+		UPDATE usage_cleanup_tasks
+		SET status = $3,
+			started_at = $4,
+			finished_at = NULL,
+			error_message = NULL,
+			updated_at = $4
+		WHERE id = (
 			SELECT id
 			FROM usage_cleanup_tasks
 			WHERE status = $1
 				OR (
 					status = $2
 					AND started_at IS NOT NULL
-					AND started_at < NOW() - ($3 * interval '1 second')
+					AND started_at < $5
 				)
 			ORDER BY created_at ASC
 			LIMIT 1
-			FOR UPDATE SKIP LOCKED
 		)
-		UPDATE usage_cleanup_tasks AS tasks
-		SET status = $4,
-			started_at = NOW(),
-			finished_at = NULL,
-			error_message = NULL,
-			updated_at = NOW()
-		FROM next
-		WHERE tasks.id = next.id
-		RETURNING tasks.id, tasks.status, tasks.filters, tasks.created_by, tasks.deleted_rows, tasks.error_message,
-			tasks.started_at, tasks.finished_at, tasks.created_at, tasks.updated_at
+		RETURNING id, status, filters, created_by, deleted_rows, error_message,
+			started_at, finished_at, created_at, updated_at
 	`
 	var task service.UsageCleanupTask
 	var filtersJSON []byte
@@ -157,8 +159,9 @@ func (r *usageCleanupRepository) ClaimNextPendingTask(ctx context.Context, stale
 		[]any{
 			service.UsageCleanupStatusPending,
 			service.UsageCleanupStatusRunning,
-			staleRunningAfterSeconds,
 			service.UsageCleanupStatusRunning,
+			now,
+			staleBefore,
 		},
 		&task.ID,
 		&task.Status,
@@ -209,10 +212,10 @@ func (r *usageCleanupRepository) UpdateTaskProgress(ctx context.Context, taskID 
 	query := `
 		UPDATE usage_cleanup_tasks
 		SET deleted_rows = $1,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2
 	`
-	_, err := r.sql.ExecContext(ctx, query, deletedRows, taskID)
+	_, err := r.sql.ExecContext(ctx, query, deletedRows, taskID, time.Now())
 	return err
 }
 
@@ -224,10 +227,10 @@ func (r *usageCleanupRepository) CancelTask(ctx context.Context, taskID int64, c
 		UPDATE usage_cleanup_tasks
 		SET status = $1,
 			canceled_by = $3,
-			canceled_at = NOW(),
-			finished_at = NOW(),
+			canceled_at = $6,
+			finished_at = $6,
 			error_message = NULL,
-			updated_at = NOW()
+			updated_at = $6
 		WHERE id = $2
 			AND status IN ($4, $5)
 		RETURNING id
@@ -239,6 +242,7 @@ func (r *usageCleanupRepository) CancelTask(ctx context.Context, taskID int64, c
 		canceledBy,
 		service.UsageCleanupStatusPending,
 		service.UsageCleanupStatusRunning,
+		time.Now(),
 	}, &id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -257,11 +261,11 @@ func (r *usageCleanupRepository) MarkTaskSucceeded(ctx context.Context, taskID i
 		UPDATE usage_cleanup_tasks
 		SET status = $1,
 			deleted_rows = $2,
-			finished_at = NOW(),
-			updated_at = NOW()
+			finished_at = $4,
+			updated_at = $4
 		WHERE id = $3
 	`
-	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusSucceeded, deletedRows, taskID)
+	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusSucceeded, deletedRows, taskID, time.Now())
 	return err
 }
 
@@ -274,11 +278,11 @@ func (r *usageCleanupRepository) MarkTaskFailed(ctx context.Context, taskID int6
 		SET status = $1,
 			deleted_rows = $2,
 			error_message = $3,
-			finished_at = NOW(),
-			updated_at = NOW()
+			finished_at = $5,
+			updated_at = $5
 		WHERE id = $4
 	`
-	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusFailed, deletedRows, errorMsg, taskID)
+	_, err := r.sql.ExecContext(ctx, query, service.UsageCleanupStatusFailed, deletedRows, errorMsg, taskID, time.Now())
 	return err
 }
 
@@ -471,16 +475,21 @@ func (r *usageCleanupRepository) createTaskWithSQL(ctx context.Context, task *se
 	if err != nil {
 		return fmt.Errorf("marshal cleanup filters: %w", err)
 	}
+	// 显式写入时间戳：SQLite 的 DEFAULT CURRENT_TIMESTAMP 是 UTC 空格分隔格式，
+	// 与驱动 time.Time 解析/项目内 RFC3339 存储约定不一致。
+	now := time.Now()
 	query := `
 		INSERT INTO usage_cleanup_tasks (
 			status,
 			filters,
 			created_by,
-			deleted_rows
-		) VALUES ($1, $2, $3, $4)
+			deleted_rows,
+			created_at,
+			updated_at
+		) VALUES ($1, $2, $3, $4, $5, $5)
 		RETURNING id, created_at, updated_at
 	`
-	if err := scanSingleRow(ctx, r.sql, query, []any{task.Status, filtersJSON, task.CreatedBy, task.DeletedRows}, &task.ID, &task.CreatedAt, &task.UpdatedAt); err != nil {
+	if err := scanSingleRow(ctx, r.sql, query, []any{task.Status, filtersJSON, task.CreatedBy, task.DeletedRows, now}, &task.ID, &task.CreatedAt, &task.UpdatedAt); err != nil {
 		return err
 	}
 	return nil

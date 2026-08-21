@@ -273,12 +273,7 @@ func (m *mockObjectStore) HeadBucket(_ context.Context) error {
 
 func newTestBackupService(repo *mockSettingRepo, dumper DBDumper, store *mockObjectStore) *BackupService {
 	cfg := &config.Config{
-		Database: config.DatabaseConfig{
-			Host:   "localhost",
-			Port:   5432,
-			User:   "test",
-			DBName: "testdb",
-		},
+		Database: config.DatabaseConfig{Path: "./data/test.db"},
 		// A fixed encryption key is the supported production posture: persisting
 		// an S3 secret requires it (#4524).
 		Totp: config.TotpConfig{EncryptionKeyConfigured: true},
@@ -293,7 +288,7 @@ func newTestBackupService(repo *mockSettingRepo, dumper DBDumper, store *mockObj
 // TOTP_ENCRYPTION_KEY, so the secret encryption key is auto-generated.
 func newTestBackupServiceEphemeralKey(repo *mockSettingRepo) *BackupService {
 	cfg := &config.Config{
-		Database: config.DatabaseConfig{Host: "localhost", Port: 5432, User: "test", DBName: "testdb"},
+		Database: config.DatabaseConfig{Path: "./data/test.db"},
 		Totp:     config.TotpConfig{EncryptionKeyConfigured: false},
 	}
 	factory := func(_ context.Context, _ *BackupS3Config) (BackupObjectStore, error) {

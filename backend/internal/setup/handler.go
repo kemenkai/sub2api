@@ -30,7 +30,6 @@ func RegisterRoutes(r *gin.Engine) {
 		protected.Use(setupGuard())
 		{
 			protected.POST("/test-db", testDatabase)
-			protected.POST("/test-redis", testRedis)
 			protected.POST("/install", install)
 		}
 	}
@@ -69,18 +68,14 @@ func validateHostname(host string) bool {
 	return validHost.MatchString(host) && len(host) <= 253
 }
 
-// validateDBName checks if database name is safe
-func validateDBName(name string) bool {
-	// Allow only alphanumeric and underscores, starting with letter
-	validName := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
-	return validName.MatchString(name) && len(name) <= 63
-}
-
-// validateUsername checks if username is safe
-func validateUsername(name string) bool {
-	// Allow only alphanumeric and underscores
-	validName := regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
-	return validName.MatchString(name) && len(name) <= 63
+// validateDBPath performs a minimal sanity check on a SQLite database path.
+func validateDBPath(path string) bool {
+	path = strings.TrimSpace(path)
+	// 仅做基本防御：禁止 NUL 与控制字符，长度限制；相对/绝对路径均允许。
+	if path == "" || len(path) > 512 {
+		return false
+	}
+	return !strings.ContainsAny(path, "\x00\n\r")
 }
 
 // validateEmail checks if email format is valid
@@ -105,25 +100,12 @@ func validatePort(port int) bool {
 	return port > 0 && port <= 65535
 }
 
-// validateSSLMode checks if SSL mode is valid
-func validateSSLMode(mode string) bool {
-	validModes := map[string]bool{
-		"disable": true, "require": true, "verify-ca": true, "verify-full": true,
-	}
-	return validModes[mode]
-}
-
 // TestDatabaseRequest represents database test request
 type TestDatabaseRequest struct {
-	Host     string `json:"host" binding:"required"`
-	Port     int    `json:"port" binding:"required"`
-	User     string `json:"user" binding:"required"`
-	Password string `json:"password"`
-	DBName   string `json:"dbname" binding:"required"`
-	SSLMode  string `json:"sslmode"`
+	Path string `json:"path"`
 }
 
-// testDatabase tests database connection
+// testDatabase tests database path availability
 func testDatabase(c *gin.Context) {
 	var req TestDatabaseRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -131,107 +113,28 @@ func testDatabase(c *gin.Context) {
 		return
 	}
 
-	// Security: Validate all inputs to prevent injection attacks
-	if !validateHostname(req.Host) {
-		response.Error(c, http.StatusBadRequest, "Invalid hostname format")
-		return
+	req.Path = strings.TrimSpace(req.Path)
+	if req.Path == "" {
+		req.Path = "./data/sub2api.db"
 	}
-	if !validatePort(req.Port) {
-		response.Error(c, http.StatusBadRequest, "Invalid port number")
-		return
-	}
-	if !validateUsername(req.User) {
-		response.Error(c, http.StatusBadRequest, "Invalid username format")
-		return
-	}
-	if !validateDBName(req.DBName) {
-		response.Error(c, http.StatusBadRequest, "Invalid database name format")
+	if !validateDBPath(req.Path) {
+		response.Error(c, http.StatusBadRequest, "Invalid database path")
 		return
 	}
 
-	if req.SSLMode == "" {
-		req.SSLMode = "disable"
-	}
-	if !validateSSLMode(req.SSLMode) {
-		response.Error(c, http.StatusBadRequest, "Invalid SSL mode")
-		return
-	}
-
-	cfg := &DatabaseConfig{
-		Host:     req.Host,
-		Port:     req.Port,
-		User:     req.User,
-		Password: req.Password,
-		DBName:   req.DBName,
-		SSLMode:  req.SSLMode,
-	}
+	cfg := &DatabaseConfig{Path: req.Path}
 
 	if err := TestDatabaseConnection(cfg); err != nil {
-		response.Error(c, http.StatusBadRequest, "Connection failed: "+err.Error())
+		response.Error(c, http.StatusBadRequest, "Check failed: "+err.Error())
 		return
 	}
 
-	response.Success(c, gin.H{"message": "Connection successful"})
-}
-
-// TestRedisRequest represents Redis test request
-type TestRedisRequest struct {
-	Host      string `json:"host" binding:"required"`
-	Port      int    `json:"port" binding:"required"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	DB        int    `json:"db"`
-	EnableTLS bool   `json:"enable_tls"`
-}
-
-// testRedis tests Redis connection
-func testRedis(c *gin.Context) {
-	var req TestRedisRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, "Invalid request: "+err.Error())
-		return
-	}
-
-	// Security: Validate inputs
-	if !validateHostname(req.Host) {
-		response.Error(c, http.StatusBadRequest, "Invalid hostname format")
-		return
-	}
-	if !validatePort(req.Port) {
-		response.Error(c, http.StatusBadRequest, "Invalid port number")
-		return
-	}
-	if req.DB < 0 || req.DB > 15 {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis database number (0-15)")
-		return
-	}
-	req.Username = strings.TrimSpace(req.Username)
-	if len(req.Username) > 128 {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis username")
-		return
-	}
-
-	cfg := &RedisConfig{
-		Host:      req.Host,
-		Port:      req.Port,
-		Username:  req.Username,
-		Password:  req.Password,
-		DB:        req.DB,
-		EnableTLS: req.EnableTLS,
-	}
-
-	if err := TestRedisConnection(cfg); err != nil {
-		response.Error(c, http.StatusBadRequest, "Connection failed: "+err.Error())
-		return
-	}
-
-	response.Success(c, gin.H{"message": "Connection successful"})
+	response.Success(c, gin.H{"message": "Database path is ready"})
 }
 
 // InstallRequest represents installation request
 type InstallRequest struct {
 	Database DatabaseConfig `json:"database" binding:"required"`
-	Redis    RedisConfig    `json:"redis" binding:"required"`
 	Admin    AdminConfig    `json:"admin" binding:"required"`
 	Server   ServerConfig   `json:"server"`
 }
@@ -255,46 +158,12 @@ func install(c *gin.Context) {
 	}
 
 	req.Admin.Email = strings.TrimSpace(req.Admin.Email)
-	req.Database.Host = strings.TrimSpace(req.Database.Host)
-	req.Database.User = strings.TrimSpace(req.Database.User)
-	req.Database.DBName = strings.TrimSpace(req.Database.DBName)
-	req.Redis.Host = strings.TrimSpace(req.Redis.Host)
-	req.Redis.Username = strings.TrimSpace(req.Redis.Username)
+	req.Database.Path = strings.TrimSpace(req.Database.Path)
 
 	// ========== COMPREHENSIVE INPUT VALIDATION ==========
-	// Database validation
-	if !validateHostname(req.Database.Host) {
-		response.Error(c, http.StatusBadRequest, "Invalid database hostname")
-		return
-	}
-	if !validatePort(req.Database.Port) {
-		response.Error(c, http.StatusBadRequest, "Invalid database port")
-		return
-	}
-	if !validateUsername(req.Database.User) {
-		response.Error(c, http.StatusBadRequest, "Invalid database username")
-		return
-	}
-	if !validateDBName(req.Database.DBName) {
-		response.Error(c, http.StatusBadRequest, "Invalid database name")
-		return
-	}
-
-	// Redis validation
-	if !validateHostname(req.Redis.Host) {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis hostname")
-		return
-	}
-	if !validatePort(req.Redis.Port) {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis port")
-		return
-	}
-	if req.Redis.DB < 0 || req.Redis.DB > 15 {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis database number")
-		return
-	}
-	if len(req.Redis.Username) > 128 {
-		response.Error(c, http.StatusBadRequest, "Invalid Redis username")
+	// Database validation（SQLite：仅校验路径）
+	if req.Database.Path != "" && !validateDBPath(req.Database.Path) {
+		response.Error(c, http.StatusBadRequest, "Invalid database path")
 		return
 	}
 
@@ -315,13 +184,6 @@ func install(c *gin.Context) {
 	}
 
 	// ========== SET DEFAULTS ==========
-	if req.Database.SSLMode == "" {
-		req.Database.SSLMode = "disable"
-	}
-	if !validateSSLMode(req.Database.SSLMode) {
-		response.Error(c, http.StatusBadRequest, "Invalid SSL mode")
-		return
-	}
 	if req.Server.Host == "" {
 		req.Server.Host = "0.0.0.0"
 	}
@@ -339,7 +201,6 @@ func install(c *gin.Context) {
 
 	cfg := &SetupConfig{
 		Database: req.Database,
-		Redis:    req.Redis,
 		Admin:    req.Admin,
 		Server:   req.Server,
 		JWT: JWTConfig{

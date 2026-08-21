@@ -59,7 +59,7 @@ func TestAffiliateRepository_TransferQuotaToBalance_UsesClaimedQuotaBeforeClear(
 	affCode := fmt.Sprintf("AFF%09d", time.Now().UnixNano()%1_000_000_000)
 	_, err := client.ExecContext(txCtx, `
 INSERT INTO user_affiliates (user_id, aff_code, aff_quota, aff_history_quota, created_at, updated_at)
-VALUES ($1, $2, $3, $3, NOW(), NOW())`, u.ID, affCode, 12.34)
+VALUES ($1, $2, $3, $3, $4, $4)`, u.ID, affCode, 12.34, time.Now())
 	require.NoError(t, err)
 
 	transferred, balance, err := repo.TransferQuotaToBalance(txCtx, u.ID)
@@ -68,11 +68,11 @@ VALUES ($1, $2, $3, $3, NOW(), NOW())`, u.ID, affCode, 12.34)
 	require.InDelta(t, 17.84, balance, 1e-9)
 
 	affQuota := querySingleFloat(t, txCtx, client,
-		"SELECT aff_quota::double precision FROM user_affiliates WHERE user_id = $1", u.ID)
+		"SELECT aff_quota FROM user_affiliates WHERE user_id = $1", u.ID)
 	require.InDelta(t, 0.0, affQuota, 1e-9)
 
 	persistedBalance := querySingleFloat(t, txCtx, client,
-		"SELECT balance::double precision FROM users WHERE id = $1", u.ID)
+		"SELECT balance FROM users WHERE id = $1", u.ID)
 	require.InDelta(t, 17.84, persistedBalance, 1e-9)
 
 	ledgerCount := querySingleInt(t, txCtx, client,
@@ -80,11 +80,11 @@ VALUES ($1, $2, $3, $3, NOW(), NOW())`, u.ID, affCode, 12.34)
 	require.Equal(t, 1, ledgerCount)
 
 	rows, err := client.QueryContext(txCtx, `
-SELECT amount::double precision,
-       balance_after::double precision,
-       aff_quota_after::double precision,
-       aff_frozen_quota_after::double precision,
-       aff_history_quota_after::double precision
+SELECT amount,
+       balance_after,
+       aff_quota_after,
+       aff_frozen_quota_after,
+       aff_history_quota_after
 FROM user_affiliate_ledger
 WHERE user_id = $1 AND action = 'transfer'
 LIMIT 1`, u.ID)
@@ -151,7 +151,7 @@ func TestAffiliateRepository_AccrueQuota_ReusesOuterTransaction(t *testing.T) {
 
 	// Visible inside the outer tx.
 	innerQuota := querySingleFloat(t, txCtx, client,
-		"SELECT aff_quota::double precision FROM user_affiliates WHERE user_id = $1", inviter.ID)
+		"SELECT aff_quota FROM user_affiliates WHERE user_id = $1", inviter.ID)
 	require.InDelta(t, 3.5, innerQuota, 1e-9)
 
 	// Roll back the outer tx; if AccrueQuota had opened its own inner tx and
@@ -190,7 +190,7 @@ func TestAffiliateRepository_TransferQuotaToBalance_EmptyQuota(t *testing.T) {
 	affCode := fmt.Sprintf("AFF%09d", time.Now().UnixNano()%1_000_000_000)
 	_, err := client.ExecContext(txCtx, `
 INSERT INTO user_affiliates (user_id, aff_code, aff_quota, aff_history_quota, created_at, updated_at)
-VALUES ($1, $2, 0, 0, NOW(), NOW())`, u.ID, affCode)
+VALUES ($1, $2, 0, 0, $3, $3)`, u.ID, affCode, time.Now())
 	require.NoError(t, err)
 
 	transferred, balance, err := repo.TransferQuotaToBalance(txCtx, u.ID)
@@ -199,7 +199,7 @@ VALUES ($1, $2, 0, 0, NOW(), NOW())`, u.ID, affCode)
 	require.InDelta(t, 0.0, balance, 1e-9)
 
 	persistedBalance := querySingleFloat(t, txCtx, client,
-		"SELECT balance::double precision FROM users WHERE id = $1", u.ID)
+		"SELECT balance FROM users WHERE id = $1", u.ID)
 	require.InDelta(t, 3.21, persistedBalance, 1e-9)
 }
 

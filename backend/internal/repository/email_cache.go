@@ -3,12 +3,13 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -19,42 +20,46 @@ const (
 	notifyCodeUserRateKeyPrefix  = "notify_code_user_rate:"
 )
 
-// verifyCodeKey generates the Redis key for email verification code.
+// errEmailCacheMiss 缓存未命中（对应原 redis.Nil 语义，调用方按 err != nil 处理）。
+var errEmailCacheMiss = errors.New("email cache miss")
+
+// verifyCodeKey generates the cache key for email verification code.
 // Email is lowercased for case-insensitive consistency.
 func verifyCodeKey(email string) string {
 	return verifyCodeKeyPrefix + strings.ToLower(email)
 }
 
-// notifyVerifyKey generates the Redis key for notify email verification code.
+// notifyVerifyKey generates the cache key for notify email verification code.
 // Email is lowercased to prevent case-sensitive key mismatch (the business layer
 // uses strings.EqualFold for comparison).
 func notifyVerifyKey(email string) string {
 	return notifyVerifyKeyPrefix + strings.ToLower(email)
 }
 
-// passwordResetKey generates the Redis key for password reset token.
+// passwordResetKey generates the cache key for password reset token.
 func passwordResetKey(email string) string {
 	return passwordResetKeyPrefix + strings.ToLower(email)
 }
 
-// passwordResetSentAtKey generates the Redis key for password reset email sent timestamp.
+// passwordResetSentAtKey generates the cache key for password reset email sent timestamp.
 func passwordResetSentAtKey(email string) string {
 	return passwordResetSentAtKeyPrefix + strings.ToLower(email)
 }
 
 type emailCache struct {
-	rdb *redis.Client
+	store *memoryStore
+	mu    sync.Mutex // 序列化限流计数器的读-改-写
 }
 
-func NewEmailCache(rdb *redis.Client) service.EmailCache {
-	return &emailCache{rdb: rdb}
+func NewEmailCache(store *memoryStore) service.EmailCache {
+	return &emailCache{store: store}
 }
 
 func (c *emailCache) GetVerificationCode(ctx context.Context, email string) (*service.VerificationCodeData, error) {
 	key := verifyCodeKey(email)
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err != nil {
-		return nil, err
+	val, found := c.store.Get(key)
+	if !found {
+		return nil, errEmailCacheMiss
 	}
 	var data service.VerificationCodeData
 	if err := json.Unmarshal([]byte(val), &data); err != nil {
@@ -69,21 +74,23 @@ func (c *emailCache) SetVerificationCode(ctx context.Context, email string, data
 	if err != nil {
 		return err
 	}
-	return c.rdb.Set(ctx, key, val, ttl).Err()
+	c.store.Set(key, string(val), ttl)
+	return nil
 }
 
 func (c *emailCache) DeleteVerificationCode(ctx context.Context, email string) error {
 	key := verifyCodeKey(email)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 // Password reset token methods
 
 func (c *emailCache) GetPasswordResetToken(ctx context.Context, email string) (*service.PasswordResetTokenData, error) {
 	key := passwordResetKey(email)
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err != nil {
-		return nil, err
+	val, found := c.store.Get(key)
+	if !found {
+		return nil, errEmailCacheMiss
 	}
 	var data service.PasswordResetTokenData
 	if err := json.Unmarshal([]byte(val), &data); err != nil {
@@ -98,34 +105,37 @@ func (c *emailCache) SetPasswordResetToken(ctx context.Context, email string, da
 	if err != nil {
 		return err
 	}
-	return c.rdb.Set(ctx, key, val, ttl).Err()
+	c.store.Set(key, string(val), ttl)
+	return nil
 }
 
 func (c *emailCache) DeletePasswordResetToken(ctx context.Context, email string) error {
 	key := passwordResetKey(email)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 // Password reset email cooldown methods
 
 func (c *emailCache) IsPasswordResetEmailInCooldown(ctx context.Context, email string) bool {
 	key := passwordResetSentAtKey(email)
-	exists, err := c.rdb.Exists(ctx, key).Result()
-	return err == nil && exists > 0
+	_, found := c.store.Get(key)
+	return found
 }
 
 func (c *emailCache) SetPasswordResetEmailCooldown(ctx context.Context, email string, ttl time.Duration) error {
 	key := passwordResetSentAtKey(email)
-	return c.rdb.Set(ctx, key, "1", ttl).Err()
+	c.store.Set(key, "1", ttl)
+	return nil
 }
 
 // Notify email verification code methods
 
 func (c *emailCache) GetNotifyVerifyCode(ctx context.Context, email string) (*service.VerificationCodeData, error) {
 	key := notifyVerifyKey(email)
-	val, err := c.rdb.Get(ctx, key).Result()
-	if err != nil {
-		return nil, err
+	val, found := c.store.Get(key)
+	if !found {
+		return nil, errEmailCacheMiss
 	}
 	var data service.VerificationCodeData
 	if err := json.Unmarshal([]byte(val), &data); err != nil {
@@ -140,12 +150,14 @@ func (c *emailCache) SetNotifyVerifyCode(ctx context.Context, email string, data
 	if err != nil {
 		return err
 	}
-	return c.rdb.Set(ctx, key, val, ttl).Err()
+	c.store.Set(key, string(val), ttl)
+	return nil
 }
 
 func (c *emailCache) DeleteNotifyVerifyCode(ctx context.Context, email string) error {
 	key := notifyVerifyKey(email)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 // User-level rate limiting for notify email verification codes
@@ -156,22 +168,16 @@ func notifyCodeUserRateKey(userID int64) string {
 
 func (c *emailCache) IncrNotifyCodeUserRate(ctx context.Context, userID int64, window time.Duration) (int64, error) {
 	key := notifyCodeUserRateKey(userID)
-	count, err := c.rdb.Incr(ctx, key).Result()
-	if err != nil {
-		return 0, err
-	}
-	// Always set TTL (idempotent) to avoid orphan keys if process crashes between INCR and EXPIRE.
-	if err := c.rdb.Expire(ctx, key, window).Err(); err != nil {
-		return count, fmt.Errorf("expire notify code rate key: %w", err)
-	}
+	// 对应原 INCR + EXPIRE（每次都设置 TTL，避免孤儿 key）：滑动窗口语义保持不变
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := c.store.GetInt(key) + 1
+	c.store.Set(key, itoa64(count), window)
 	return count, nil
 }
 
 func (c *emailCache) GetNotifyCodeUserRate(ctx context.Context, userID int64) (int64, error) {
 	key := notifyCodeUserRateKey(userID)
-	count, err := c.rdb.Get(ctx, key).Int64()
-	if err != nil {
-		return 0, err
-	}
-	return count, nil
+	// 未存在时返回 0（原实现返回 redis.Nil 错误，调用方按 err != nil 视为 0 处理）
+	return c.store.GetInt(key), nil
 }

@@ -806,7 +806,7 @@ func (s *adminServiceImpl) listAffiliateBalanceHistory(ctx context.Context, user
 
 	rows, err := s.entClient.QueryContext(ctx, `
 SELECT id,
-       amount::double precision,
+       CAST(amount AS REAL),
        created_at
 FROM user_affiliate_ledger
 WHERE user_id = $1

@@ -7,20 +7,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const passkeySessionPrefix = "passkey:session:"
 
+// passkeySessionStore（进程内实现）。
+//
+// 单进程语义说明：Consume 对应原 GETDEL（原子取出并删除，一次性消费），
+// 由实例级互斥锁保护 Get+Delete 组合，单进程下与 GETDEL 语义等价。
 type passkeySessionStore struct {
-	redis *redis.Client
+	store *memoryStore
+	mu    sync.Mutex
 }
 
-func NewPasskeySessionStore(redisClient *redis.Client) service.PasskeySessionStore {
-	return &passkeySessionStore{redis: redisClient}
+func NewPasskeySessionStore(store *memoryStore) service.PasskeySessionStore {
+	return &passkeySessionStore{store: store}
 }
 
 func (s *passkeySessionStore) Store(
@@ -40,9 +45,7 @@ func (s *passkeySessionStore) Store(
 	if err != nil {
 		return "", fmt.Errorf("encode passkey session: %w", err)
 	}
-	if err = s.redis.Set(ctx, passkeySessionPrefix+token, payload, ttl).Err(); err != nil {
-		return "", fmt.Errorf("store passkey session: %w", err)
-	}
+	s.store.Set(passkeySessionPrefix+token, string(payload), ttl)
 	return token, nil
 }
 
@@ -54,15 +57,20 @@ func (s *passkeySessionStore) Consume(
 	if token == "" || len(token) > 128 {
 		return nil, service.ErrPasskeySession
 	}
-	payload, err := s.redis.GetDel(ctx, passkeySessionPrefix+token).Bytes()
-	if err == redis.Nil {
+
+	// GETDEL 语义：原子取出并删除，保证一次性消费
+	s.mu.Lock()
+	payload, found := s.store.Get(passkeySessionPrefix + token)
+	if found {
+		s.store.Delete(passkeySessionPrefix + token)
+	}
+	s.mu.Unlock()
+
+	if !found {
 		return nil, service.ErrPasskeySession
 	}
-	if err != nil {
-		return nil, fmt.Errorf("consume passkey session: %w", err)
-	}
 	var session service.PasskeySession
-	if err = json.Unmarshal(payload, &session); err != nil {
+	if err := json.Unmarshal([]byte(payload), &session); err != nil {
 		return nil, service.ErrPasskeySession
 	}
 	return &session, nil

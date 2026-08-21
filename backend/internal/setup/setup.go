@@ -3,11 +3,11 @@ package setup
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
-	_ "github.com/lib/pq"
-	"github.com/redis/go-redis/v9"
+	_ "modernc.org/sqlite" // SQLite 驱动，driver 名 "sqlite"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -30,6 +29,7 @@ const (
 	defaultUserConcurrency     = 5
 	simpleModeAdminConcurrency = 30
 	defaultMigrationTimeout    = 60 * time.Second
+	defaultSQLitePath          = "./data/sub2api.db"
 )
 
 func setupDefaultAdminConcurrency() int {
@@ -76,7 +76,6 @@ func GetInstallLockPath() string {
 // SetupConfig holds the setup configuration
 type SetupConfig struct {
 	Database                DatabaseConfig `json:"database" yaml:"database"`
-	Redis                   RedisConfig    `json:"redis" yaml:"redis"`
 	Admin                   AdminConfig    `json:"admin" yaml:"-"` // Not stored in config file
 	Server                  ServerConfig   `json:"server" yaml:"server"`
 	JWT                     JWTConfig      `json:"jwt" yaml:"jwt"`
@@ -84,23 +83,11 @@ type SetupConfig struct {
 	MigrationTimeoutSeconds int            `json:"migration_timeout_seconds" yaml:"migration_timeout_seconds,omitempty"`
 }
 
+// DatabaseConfig 仅包含 SQLite 数据库文件路径。
 type DatabaseConfig struct {
-	Host     string `json:"host" yaml:"host"`
-	Port     int    `json:"port" yaml:"port"`
-	User     string `json:"user" yaml:"user"`
-	Password string `json:"password" yaml:"password"`
-	DBName   string `json:"dbname" yaml:"dbname"`
-	SSLMode  string `json:"sslmode" yaml:"sslmode"`
+	Path string `json:"path" yaml:"path"`
 }
 
-type RedisConfig struct {
-	Host      string `json:"host" yaml:"host"`
-	Port      int    `json:"port" yaml:"port"`
-	Username  string `json:"username" yaml:"username"`
-	Password  string `json:"password" yaml:"password"`
-	DB        int    `json:"db" yaml:"db"`
-	EnableTLS bool   `json:"enable_tls" yaml:"enable_tls"`
-}
 
 type AdminConfig struct {
 	Email    string `json:"email"`
@@ -178,35 +165,30 @@ func NeedsSetup() bool {
 	return true
 }
 
-func buildPostgresDSN(cfg *DatabaseConfig, dbName string) string {
-	return fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Host, cfg.Port, cfg.User, cfg.Password, dbName, cfg.SSLMode,
-	)
+// normalizeDBPath returns the configured SQLite path or the default.
+func normalizeDBPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return defaultSQLitePath
+	}
+	return path
 }
 
-func buildDatabaseConnectionDSNs(cfg *DatabaseConfig) (bootstrapDSN, targetDSN string) {
-	return buildPostgresDSN(cfg, "postgres"), buildPostgresDSN(cfg, cfg.DBName)
-}
-
-// TestDatabaseConnection tests the database connection and creates database if not exists
+// TestDatabaseConnection 验证 SQLite 数据库路径可用（自动创建数据目录）。
 func TestDatabaseConnection(cfg *DatabaseConfig) error {
-	// First, connect to the default 'postgres' database to check/create target database.
-	// Connecting to cfg.DBName here fails when the target database has not been
-	// created yet, so the bootstrap connection must use PostgreSQL's maintenance DB.
-	defaultDSN, targetDSN := buildDatabaseConnectionDSNs(cfg)
-
-	db, err := sql.Open("postgres", defaultDSN)
-	if err != nil {
-		return fmt.Errorf("failed to connect to PostgreSQL: %w", err)
+	path := normalizeDBPath(cfg.Path)
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("failed to create database directory '%s': %w", dir, err)
+		}
 	}
 
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		return fmt.Errorf("failed to open SQLite database: %w", err)
+	}
 	defer func() {
-		if db == nil {
-			return
-		}
 		if err := db.Close(); err != nil {
-			logger.LegacyPrintf("setup", "failed to close postgres connection: %v", err)
+			logger.LegacyPrintf("setup", "failed to close sqlite connection: %v", err)
 		}
 	}()
 
@@ -216,83 +198,6 @@ func TestDatabaseConnection(cfg *DatabaseConfig) error {
 	if err := db.PingContext(ctx); err != nil {
 		return fmt.Errorf("ping failed: %w", err)
 	}
-
-	// Check if target database exists
-	var exists bool
-	row := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)", cfg.DBName)
-	if err := row.Scan(&exists); err != nil {
-		return fmt.Errorf("failed to check database existence: %w", err)
-	}
-
-	// Create database if not exists
-	if !exists {
-		// 注意：数据库名不能参数化，依赖前置输入校验保障安全。
-		// Note: Database names cannot be parameterized, but we've already validated cfg.DBName
-		// in the handler using validateDBName() which only allows [a-zA-Z][a-zA-Z0-9_]*
-		_, err := db.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE %s", cfg.DBName))
-		if err != nil {
-			return fmt.Errorf("failed to create database '%s': %w", cfg.DBName, err)
-		}
-		logger.LegacyPrintf("setup", "Database '%s' created successfully", cfg.DBName)
-	}
-
-	// Now connect to the target database to verify
-	if err := db.Close(); err != nil {
-		logger.LegacyPrintf("setup", "failed to close postgres connection: %v", err)
-	}
-	db = nil
-
-	targetDB, err := sql.Open("postgres", targetDSN)
-	if err != nil {
-		return fmt.Errorf("failed to connect to database '%s': %w", cfg.DBName, err)
-	}
-
-	defer func() {
-		if err := targetDB.Close(); err != nil {
-			logger.LegacyPrintf("setup", "failed to close postgres connection: %v", err)
-		}
-	}()
-
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel2()
-
-	if err := targetDB.PingContext(ctx2); err != nil {
-		return fmt.Errorf("ping target database failed: %w", err)
-	}
-
-	return nil
-}
-
-// TestRedisConnection tests the Redis connection
-func TestRedisConnection(cfg *RedisConfig) error {
-	opts := &redis.Options{
-		Addr:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Username: cfg.Username,
-		Password: cfg.Password,
-		DB:       cfg.DB,
-	}
-
-	if cfg.EnableTLS {
-		opts.TLSConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			ServerName: cfg.Host,
-		}
-	}
-
-	rdb := redis.NewClient(opts)
-	defer func() {
-		if err := rdb.Close(); err != nil {
-			logger.LegacyPrintf("setup", "failed to close redis client: %v", err)
-		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		return fmt.Errorf("ping failed: %w", err)
-	}
-
 	return nil
 }
 
@@ -302,6 +207,8 @@ func Install(cfg *SetupConfig) error {
 	if !NeedsSetup() {
 		return fmt.Errorf("system is already installed, re-installation is not allowed")
 	}
+
+	cfg.Database.Path = normalizeDBPath(cfg.Database.Path)
 
 	// Generate JWT secret if not provided
 	if cfg.JWT.Secret == "" {
@@ -313,16 +220,14 @@ func Install(cfg *SetupConfig) error {
 		logger.LegacyPrintf("setup", "%s", "Warning: JWT secret auto-generated. Consider setting a fixed secret for production.")
 	}
 
-	// Test connections
+	// Test database path
 	if err := TestDatabaseConnection(&cfg.Database); err != nil {
-		return fmt.Errorf("database connection failed: %w", err)
+		return fmt.Errorf("database check failed: %w", err)
 	}
 
-	if err := TestRedisConnection(&cfg.Redis); err != nil {
-		return fmt.Errorf("redis connection failed: %w", err)
-	}
+	// SQLite 本地运行不再强制 Redis 可用性检查（Redis 将在后续阶段移除）。
 
-	// Initialize database
+	// Initialize database schema
 	if err := initializeDatabase(cfg); err != nil {
 		return fmt.Errorf("database initialization failed: %w", err)
 	}
@@ -351,27 +256,26 @@ func createInstallLock() error {
 	return os.WriteFile(GetInstallLockPath(), []byte(content), 0400) // Read-only for owner
 }
 
-func initializeDatabase(cfg *SetupConfig) error {
-	dsn := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Database.Host, cfg.Database.Port, cfg.Database.User,
-		cfg.Database.Password, cfg.Database.DBName, cfg.Database.SSLMode,
-	)
+// openSetupDB 打开安装流程使用的 SQLite 连接。
+func openSetupDB(cfg *SetupConfig) (*sql.DB, error) {
+	return repository.OpenSQLiteDB(cfg.Database.Path)
+}
 
-	db, err := sql.Open("postgres", dsn)
+func initializeDatabase(cfg *SetupConfig) error {
+	db, err := openSetupDB(cfg)
 	if err != nil {
 		return err
 	}
 
 	defer func() {
 		if err := db.Close(); err != nil {
-			logger.LegacyPrintf("setup", "failed to close postgres connection: %v", err)
+			logger.LegacyPrintf("setup", "failed to close sqlite connection: %v", err)
 		}
 	}()
 
 	migrationCtx, cancel := context.WithTimeout(context.Background(), cfg.migrationTimeout())
 	defer cancel()
-	return repository.ApplyMigrations(migrationCtx, db)
+	return repository.MigrateSQLite(migrationCtx, db)
 }
 
 func (cfg *SetupConfig) migrationTimeout() time.Duration {
@@ -382,20 +286,14 @@ func (cfg *SetupConfig) migrationTimeout() time.Duration {
 }
 
 func createAdminUser(cfg *SetupConfig) (bool, string, error) {
-	dsn := fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		cfg.Database.Host, cfg.Database.Port, cfg.Database.User,
-		cfg.Database.Password, cfg.Database.DBName, cfg.Database.SSLMode,
-	)
-
-	db, err := sql.Open("postgres", dsn)
+	db, err := openSetupDB(cfg)
 	if err != nil {
 		return false, "", err
 	}
 
 	defer func() {
 		if err := db.Close(); err != nil {
-			logger.LegacyPrintf("setup", "failed to close postgres connection: %v", err)
+			logger.LegacyPrintf("setup", "failed to close sqlite connection: %v", err)
 		}
 	}()
 
@@ -470,7 +368,6 @@ func writeConfigFile(cfg *SetupConfig) error {
 	yamlConfig := struct {
 		Server   ServerConfig   `yaml:"server"`
 		Database DatabaseConfig `yaml:"database"`
-		Redis    RedisConfig    `yaml:"redis"`
 		JWT      struct {
 			Secret     string `yaml:"secret"`
 			ExpireHour int    `yaml:"expire_hour"`
@@ -489,7 +386,6 @@ func writeConfigFile(cfg *SetupConfig) error {
 	}{
 		Server:   cfg.Server,
 		Database: cfg.Database,
-		Redis:    cfg.Redis,
 		JWT: struct {
 			Secret     string `yaml:"secret"`
 			ExpireHour int    `yaml:"expire_hour"`
@@ -577,20 +473,7 @@ func AutoSetupFromEnv() error {
 	// Build config from environment variables
 	cfg := &SetupConfig{
 		Database: DatabaseConfig{
-			Host:     getEnvOrDefault("DATABASE_HOST", "localhost"),
-			Port:     getEnvIntOrDefault("DATABASE_PORT", 5432),
-			User:     getEnvOrDefault("DATABASE_USER", "postgres"),
-			Password: getEnvOrDefault("DATABASE_PASSWORD", ""),
-			DBName:   getEnvOrDefault("DATABASE_DBNAME", "sub2api"),
-			SSLMode:  getEnvOrDefault("DATABASE_SSLMODE", "disable"),
-		},
-		Redis: RedisConfig{
-			Host:      getEnvOrDefault("REDIS_HOST", "localhost"),
-			Port:      getEnvIntOrDefault("REDIS_PORT", 6379),
-			Username:  getEnvOrDefault("REDIS_USERNAME", ""),
-			Password:  getEnvOrDefault("REDIS_PASSWORD", ""),
-			DB:        getEnvIntOrDefault("REDIS_DB", 0),
-			EnableTLS: getEnvOrDefault("REDIS_ENABLE_TLS", "false") == "true",
+			Path: getEnvOrDefault("DATABASE_PATH", defaultSQLitePath),
 		},
 		Admin: AdminConfig{
 			Email:    getEnvOrDefault("ADMIN_EMAIL", "admin@sub2api.local"),
@@ -619,19 +502,14 @@ func AutoSetupFromEnv() error {
 		logger.LegacyPrintf("setup", "%s", "Warning: JWT secret auto-generated. Consider setting a fixed secret for production.")
 	}
 
-	// Test database connection
-	logger.LegacyPrintf("setup", "%s", "Testing database connection...")
+	// Check database path
+	logger.LegacyPrintf("setup", "%s", "Checking database path...")
 	if err := TestDatabaseConnection(&cfg.Database); err != nil {
-		return fmt.Errorf("database connection failed: %w", err)
+		return fmt.Errorf("database check failed: %w", err)
 	}
-	logger.LegacyPrintf("setup", "%s", "Database connection successful")
+	logger.LegacyPrintf("setup", "Database ready: %s", cfg.Database.Path)
 
-	// Test Redis connection
-	logger.LegacyPrintf("setup", "%s", "Testing Redis connection...")
-	if err := TestRedisConnection(&cfg.Redis); err != nil {
-		return fmt.Errorf("redis connection failed: %w", err)
-	}
-	logger.LegacyPrintf("setup", "%s", "Redis connection successful")
+	// SQLite 本地运行不再强制 Redis 可用性检查（Redis 将在后续阶段移除）。
 
 	// Initialize database
 	logger.LegacyPrintf("setup", "%s", "Initializing database...")

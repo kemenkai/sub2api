@@ -65,6 +65,8 @@ const (
 	FieldManifestHash = "manifest_hash"
 	// FieldRetryCount holds the string denoting the retry_count field in the database.
 	FieldRetryCount = "retry_count"
+	// FieldSessionID holds the string denoting the session_id field in the database.
+	FieldSessionID = "session_id"
 	// FieldVersion holds the string denoting the version field in the database.
 	FieldVersion = "version"
 	// FieldOutputExpiresAt holds the string denoting the output_expires_at field in the database.
@@ -126,6 +128,7 @@ var Columns = []string{
 	FieldRequestHash,
 	FieldManifestHash,
 	FieldRetryCount,
+	FieldSessionID,
 	FieldVersion,
 	FieldOutputExpiresAt,
 	FieldInputDeletedAt,
@@ -199,6 +202,8 @@ var (
 	ManifestHashValidator func(string) error
 	// DefaultRetryCount holds the default value on creation for the "retry_count" field.
 	DefaultRetryCount int
+	// SessionIDValidator is a validator for the "session_id" field. It is called by the builders before save.
+	SessionIDValidator func(string) error
 	// DefaultVersion holds the default value on creation for the "version" field.
 	DefaultVersion int
 	// LastErrorCodeValidator is a validator for the "last_error_code" field. It is called by the builders before save.
@@ -347,6 +352,11 @@ func ByManifestHash(opts ...sql.OrderTermOption) OrderOption {
 // ByRetryCount orders the results by the retry_count field.
 func ByRetryCount(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRetryCount, opts...).ToFunc()
+}
+
+// BySessionID orders the results by the session_id field.
+func BySessionID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSessionID, opts...).ToFunc()
 }
 
 // ByVersion orders the results by the version field.

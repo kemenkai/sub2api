@@ -12,8 +12,6 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron/v3"
 	"go.uber.org/zap"
 )
@@ -22,22 +20,14 @@ const (
 	opsCleanupJobName = "ops_cleanup"
 
 	opsCleanupLeaderLockKeyDefault = "ops:cleanup:leader"
-	opsCleanupLeaderLockTTLDefault = 30 * time.Minute
 )
 
 var opsCleanupCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
-var opsCleanupReleaseScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-end
-return 0
-`)
-
 // OpsCleanupService periodically deletes old ops data to prevent unbounded DB growth.
 //
 // - Scheduling: 5-field cron spec (minute hour dom month dow).
-// - Multi-instance: best-effort Redis leader lock so only one node runs cleanup.
+// - 单进程部署：原 Redis leader lock 退化为进程内互斥锁（ops_advisory_lock.go）。
 // - Safety: deletes in batches to avoid long transactions.
 //
 // 附带：在 runCleanupOnce 末尾调用 ChannelMonitorService.RunDailyMaintenance，
@@ -45,12 +35,9 @@ return 0
 type OpsCleanupService struct {
 	opsRepo           OpsRepository
 	db                *sql.DB
-	redisClient       *redis.Client
 	cfg               *config.Config
 	channelMonitorSvc *ChannelMonitorService
 	settingRepo       SettingRepository
-
-	instanceID string
 
 	// mu 守护 cron 实例切换 + effective 配置切换。
 	// 这里不再用 startOnce/stopOnce，是因为 Reload 需要"停旧 cron 重启新 cron"，
@@ -60,14 +47,11 @@ type OpsCleanupService struct {
 	started   bool
 	stopped   bool
 	effective config.OpsCleanupConfig
-
-	warnNoRedisOnce sync.Once
 }
 
 func NewOpsCleanupService(
 	opsRepo OpsRepository,
 	db *sql.DB,
-	redisClient *redis.Client,
 	cfg *config.Config,
 	channelMonitorSvc *ChannelMonitorService,
 	settingRepo SettingRepository,
@@ -75,11 +59,9 @@ func NewOpsCleanupService(
 	return &OpsCleanupService{
 		opsRepo:           opsRepo,
 		db:                db,
-		redisClient:       redisClient,
 		cfg:               cfg,
 		channelMonitorSvc: channelMonitorSvc,
 		settingRepo:       settingRepo,
-		instanceID:        uuid.NewString(),
 	}
 }
 
@@ -345,32 +327,8 @@ func (s *OpsCleanupService) tryAcquireLeaderLock(ctx context.Context) (func(), b
 		return nil, true
 	}
 
-	key := opsCleanupLeaderLockKeyDefault
-	ttl := opsCleanupLeaderLockTTLDefault
-
-	// Prefer Redis leader lock when available, but avoid stampeding the DB when Redis is flaky by
-	// falling back to a DB advisory lock.
-	if s.redisClient != nil {
-		ok, err := s.redisClient.SetNX(ctx, key, s.instanceID, ttl).Result()
-		if err == nil {
-			if !ok {
-				return nil, false
-			}
-			return func() {
-				_, _ = opsCleanupReleaseScript.Run(ctx, s.redisClient, []string{key}, s.instanceID).Result()
-			}, true
-		}
-		// Redis error: fall back to DB advisory lock.
-		s.warnNoRedisOnce.Do(func() {
-			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] leader lock SetNX failed; falling back to DB advisory lock: %v", err)
-		})
-	} else {
-		s.warnNoRedisOnce.Do(func() {
-			logger.LegacyPrintf("service.ops_cleanup", "[OpsCleanup] redis not configured; using DB advisory lock")
-		})
-	}
-
-	release, ok := tryAcquireDBAdvisoryLock(ctx, s.db, hashAdvisoryLockID(key))
+	// 单进程部署：进程内互斥锁替代原 Redis SETNX + Lua 释放脚本。
+	release, ok := tryAcquireDBAdvisoryLock(ctx, s.db, hashAdvisoryLockID(opsCleanupLeaderLockKeyDefault))
 	if !ok {
 		return nil, false
 	}

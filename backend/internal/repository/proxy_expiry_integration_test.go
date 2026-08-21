@@ -37,10 +37,11 @@ func (s *ProxyExpirySuite) mkProxy(name, mode string, expiresAt *time.Time, back
 
 func (s *ProxyExpirySuite) mkAccountWithProxy(proxyID int64) int64 {
 	var id int64
+	now := time.Now()
 	err := scanSingleRow(s.ctx, s.tx, `
 		INSERT INTO accounts (name, platform, type, credentials, extra, status, proxy_id, created_at, updated_at)
-		VALUES ($1,'claude','api','{}','{}','active',$2,NOW(),NOW()) RETURNING id`,
-		[]any{"acc-" + time.Now().Format("150405.000000"), proxyID}, &id)
+		VALUES ($1,'claude','api','{}','{}','active',$2,$3,$3) RETURNING id`,
+		[]any{"acc-" + time.Now().Format("150405.000000"), proxyID, now}, &id)
 	s.Require().NoError(err)
 	return id
 }

@@ -73,7 +73,7 @@ func TestManager_SearchWithBestProvider_UsesFirstAvailable(t *testing.T) {
 	require.Equal(t, "from brave", resp.Results[0].Snippet)
 }
 
-func TestManager_SearchWithBestProvider_NilRedis(t *testing.T) {
+func TestManager_SearchWithBestProvider_NilStore(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := braveResponse{}
 		resp.Web.Results = []braveResult{{URL: "https://test.com", Title: "Test", Description: "result"}}
@@ -96,14 +96,14 @@ func TestManager_SearchWithBestProvider_NilRedis(t *testing.T) {
 	require.Len(t, resp.Results, 1)
 }
 
-func TestManager_GetUsage_NilRedis(t *testing.T) {
+func TestManager_GetUsage_NilStore(t *testing.T) {
 	m := NewManager(nil, nil)
 	used, err := m.GetUsage(context.Background(), "brave")
 	require.NoError(t, err)
 	require.Equal(t, int64(0), used)
 }
 
-func TestManager_GetAllUsage_NilRedis(t *testing.T) {
+func TestManager_GetAllUsage_NilStore(t *testing.T) {
 	m := NewManager([]ProviderConfig{
 		{Type: "brave"},
 	}, nil)
@@ -246,9 +246,9 @@ func TestIsProxyError_APIError_NotProxy(t *testing.T) {
 	require.False(t, isProxyError(fmt.Errorf("API rate limit exceeded")))
 }
 
-// --- isProxyAvailable (nil Redis) ---
+// --- isProxyAvailable (nil store) ---
 
-func TestIsProxyAvailable_NilRedis(t *testing.T) {
+func TestIsProxyAvailable_NilStore(t *testing.T) {
 	m := NewManager(nil, nil)
 	require.True(t, m.isProxyAvailable(context.Background(), 42))
 }
@@ -316,8 +316,72 @@ func TestNewHTTPClient_ValidSOCKS5Proxy(t *testing.T) {
 
 // --- ResetUsage ---
 
-func TestManager_ResetUsage_NilRedis(t *testing.T) {
+func TestManager_ResetUsage_NilStore(t *testing.T) {
 	m := NewManager(nil, nil)
 	err := m.ResetUsage(context.Background(), "brave")
 	require.NoError(t, err)
+}
+
+// --- quotaStore 内存配额语义 ---
+
+func TestQuotaStore_ReserveExhaustRollbackReset(t *testing.T) {
+	m := NewManager(nil, newQuotaStore())
+	cfg := ProviderConfig{Type: "brave", APIKey: "k", QuotaLimit: 2}
+	ctx := context.Background()
+
+	allowed, incremented := m.tryReserveQuota(ctx, cfg)
+	require.True(t, allowed)
+	require.True(t, incremented)
+	allowed, incremented = m.tryReserveQuota(ctx, cfg)
+	require.True(t, allowed)
+	require.True(t, incremented)
+
+	// 第三次超限：拒绝且计数回滚
+	allowed, incremented = m.tryReserveQuota(ctx, cfg)
+	require.False(t, allowed)
+	require.False(t, incremented)
+
+	used, err := m.GetUsage(ctx, "brave")
+	require.NoError(t, err)
+	require.Equal(t, int64(2), used)
+
+	// 失败回滚释放一个额度
+	m.rollbackQuota(ctx, cfg)
+	used, err = m.GetUsage(ctx, "brave")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), used)
+
+	// ResetUsage 清零后可重新预留
+	require.NoError(t, m.ResetUsage(ctx, "brave"))
+	used, err = m.GetUsage(ctx, "brave")
+	require.NoError(t, err)
+	require.Equal(t, int64(0), used)
+	allowed, _ = m.tryReserveQuota(ctx, cfg)
+	require.True(t, allowed)
+}
+
+func TestQuotaStore_ProxyUnavailableFlagTTL(t *testing.T) {
+	m := NewManager(nil, newQuotaStore())
+	ctx := context.Background()
+
+	require.True(t, m.isProxyAvailable(ctx, 42))
+	m.markProxyUnavailable(ctx, ProviderConfig{ProxyID: 42}, "")
+	require.False(t, m.isProxyAvailable(ctx, 42))
+	// 其他代理不受影响
+	require.True(t, m.isProxyAvailable(ctx, 43))
+}
+
+func TestQuotaStore_QuotaWindowExpiry(t *testing.T) {
+	store := newQuotaStore()
+	key := quotaRedisKey("brave")
+
+	require.Equal(t, int64(1), store.incr(key, 50*time.Millisecond))
+	require.Equal(t, int64(2), store.incr(key, 50*time.Millisecond))
+	require.Equal(t, int64(2), store.get(key))
+
+	time.Sleep(100 * time.Millisecond)
+
+	// 窗口过期后计数重置
+	require.Equal(t, int64(0), store.get(key))
+	require.Equal(t, int64(1), store.incr(key, 50*time.Millisecond))
 }

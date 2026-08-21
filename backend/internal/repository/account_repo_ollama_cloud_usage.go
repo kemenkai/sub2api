@@ -2,29 +2,79 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"sort"
+	"strings"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
-const (
-	ollamaCloudBaseURLRegexSQL       = `^[hH][tT][tT][pP][sS]://([wW][wW][wW]\.)?[oO][lL][lL][aA][mM][aA]\.[cC][oO][mM](:443)?(/v1)?$`
-	ollamaCloudBaseURLMatchSQLPrefix = "btrim("
-	ollamaCloudBaseURLMatchSQLSuffix = ") ~ '" + ollamaCloudBaseURLRegexSQL + "'"
-	ollamaCloudUsageEligibleSQL      = `
+// ollamaCloudBaseURLRegex 与原 PG 正则一致：scheme/host 大小写不敏感，
+// 可选 www.、可选 :443、可选路径 /v1（路径大小写敏感）。
+const ollamaCloudBaseURLRegex = `^[hH][tT][tT][pP][sS]://([wW][wW][wW]\.)?[oO][lL][lL][aA][mM][aA]\.[cC][oO][mM](:443)?(/v1)?$`
+
+var ollamaCloudBaseURLRegexp = regexp.MustCompile(ollamaCloudBaseURLRegex)
+
+// ollamaCloudBaseURLGlobs 枚举全部 8 种合法 URL 的 GLOB 模式：
+// scheme/host 字母转为字符类（大小写不敏感），路径 /v1 保持小写字面量
+// （与原 PG 正则语义一致）。SQLite 无正则运算符，用 GLOB 全串匹配等价表达。
+var ollamaCloudBaseURLGlobs = func() []string {
+	out := make([]string, 0, 8)
+	for _, www := range []string{"", "www."} {
+		for _, port := range []string{"", ":443"} {
+			for _, path := range []string{"", "/v1"} {
+				raw := "https://" + www + "ollama.com" + port + path
+				out = append(out, globCaseInsensitiveExceptSuffix(raw, path))
+			}
+		}
+	}
+	return out
+}()
+
+// globCaseInsensitiveExceptSuffix 将 raw 中除 suffix 以外的字母转为 GLOB
+// 大小写字符类（如 o → [oO]），suffix 保持原样（大小写敏感）。
+func globCaseInsensitiveExceptSuffix(raw, suffix string) string {
+	head := strings.TrimSuffix(raw, suffix)
+	var sb strings.Builder
+	for _, c := range head {
+		if c >= 'a' && c <= 'z' {
+			sb.WriteByte('[')
+			sb.WriteRune(c)
+			sb.WriteRune(c - 32)
+			sb.WriteByte(']')
+		} else {
+			sb.WriteRune(c)
+		}
+	}
+	sb.WriteString(suffix)
+	return sb.String()
+}
+
+var ollamaCloudUsageEligibleSQL = `
 	platform IN ('openai', 'anthropic')
 	AND type = 'apikey'
-	AND ` + ollamaCloudBaseURLMatchSQLPrefix + `credentials ->> 'base_url'` + ollamaCloudBaseURLMatchSQLSuffix + `
-	AND jsonb_typeof(credentials -> 'api_key') = 'string'
+	AND ` + ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'") + `
+	AND json_type(credentials, '$.api_key') = 'text'
 `
-)
 
 func ollamaCloudBaseURLMatchesSQL(expression string) string {
-	return ollamaCloudBaseURLMatchSQLPrefix + expression + ollamaCloudBaseURLMatchSQLSuffix
+	trimmed := "trim(" + expression + ")"
+	patterns := make([]string, 0, len(ollamaCloudBaseURLGlobs))
+	for _, glob := range ollamaCloudBaseURLGlobs {
+		patterns = append(patterns, trimmed+" GLOB '"+glob+"'")
+	}
+	return "(" + strings.Join(patterns, " OR ") + ")"
+}
+
+// ollamaCloudBaseURLCandidateMatch 是 ollamaCloudBaseURLMatchesSQL 的 Go 侧等价判定
+// （单测用来对账 service.IsOllamaCloudUsageAccount 的语义）。
+func ollamaCloudBaseURLCandidateMatch(baseURL string) bool {
+	return ollamaCloudBaseURLRegexp.MatchString(strings.TrimSpace(baseURL))
 }
 
 // ListOllamaCloudUsageGroupAccounts resolves every sibling for all supplied
@@ -53,14 +103,20 @@ func (r *accountRepository) ListOllamaCloudUsageGroupAccounts(ctx context.Contex
 	if len(keys) == 0 {
 		return []service.Account{}, nil
 	}
+	placeholders := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		placeholders[i] = "$" + itoa(i+1)
+		args[i] = key
+	}
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT id
 		FROM accounts
 		WHERE deleted_at IS NULL
 			AND `+ollamaCloudUsageEligibleSQL+`
-			AND credentials ->> 'api_key' = ANY($1)
+			AND credentials ->> 'api_key' IN (`+strings.Join(placeholders, ", ")+`)
 		ORDER BY id
-	`, pq.Array(keys))
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -235,18 +291,26 @@ func (r *accountRepository) updateOllamaCloudUsageGroup(
 		for index := range members {
 			memberIDs[index] = members[index].id
 		}
+		// PG: (COALESCE(extra,'{}') - k1 - k2 - k3) || payload（顶层键替换）。
+		// SQLite: json_remove 删键后 json_patch 合并；三键已删除，patch 等价顶层替换。
+		idArgs := int64Args(memberIDs)
+		args := make([]any, 0, len(idArgs)+3)
+		args = append(args, string(encoded), apiKey, time.Now())
+		args = append(args, idArgs...)
 		result, err := client.ExecContext(txCtx, `
 			UPDATE accounts
-			SET extra = (COALESCE(extra, '{}'::jsonb)
-					- 'ollama_cloud_usage_session'
-					- 'ollama_cloud_usage_auto_refresh'
-					- 'ollama_cloud_usage_snapshot') || $1::jsonb,
-				updated_at = NOW()
+			SET extra = json_patch(
+					json_remove(COALESCE(extra, '{}'),
+						'$.ollama_cloud_usage_session',
+						'$.ollama_cloud_usage_auto_refresh',
+						'$.ollama_cloud_usage_snapshot'),
+					$1),
+				updated_at = $3
 			WHERE deleted_at IS NULL
 				AND `+ollamaCloudUsageEligibleSQL+`
 				AND credentials ->> 'api_key' = $2
-				AND id = ANY($3)
-		`, string(encoded), apiKey, pq.Array(memberIDs))
+				AND id IN (`+inClause(4, len(memberIDs))+`)
+		`, args...)
 		if err != nil {
 			return err
 		}
@@ -297,17 +361,16 @@ func lockOllamaCloudUsageGroup(
 			id = $2
 				AND platform = $3
 				AND type = $4
-				AND credentials = $5::jsonb
-				AND proxy_id IS NOT DISTINCT FROM $6,
-			COALESCE((extra -> 'ollama_cloud_usage_session')::text, 'null'),
-			COALESCE((extra -> 'ollama_cloud_usage_auto_refresh')::text, 'null'),
-			COALESCE((extra -> 'ollama_cloud_usage_snapshot')::text, 'null')
+				AND credentials = $5
+				AND proxy_id IS $6,
+			COALESCE(extra -> 'ollama_cloud_usage_session', 'null'),
+			COALESCE(extra -> 'ollama_cloud_usage_auto_refresh', 'null'),
+			COALESCE(extra -> 'ollama_cloud_usage_snapshot', 'null')
 		FROM accounts
 		WHERE deleted_at IS NULL
 			AND `+ollamaCloudUsageEligibleSQL+`
 			AND credentials ->> 'api_key' = $1
 		ORDER BY id
-		FOR NO KEY UPDATE
 	`, apiKey, account.ID, account.Platform, account.Type, string(credentials), proxyID)
 	if err != nil {
 		return nil, err
@@ -354,53 +417,137 @@ func canonicalJSON(raw string) string {
 	return string(encoded)
 }
 
-// ollamaCloudUsageParseRFC3339SQL reuses the verified RFC3339(/Nano) parse path
-// for a snapshot timestamp expression. Invalid or missing values fail open to NULL.
+// ollamaSnapshotTimes 是快照里三个时间字段的宽松解析结果。
+// PG 版用 jsonpath datetime() 逐字段解析并 fail-open（非法值视为缺失），
+// Go 侧用 time.Parse 逐字段解析保持同一口径。
+type ollamaSnapshotTimes struct {
+	status        string
+	fetchedAt     *time.Time
+	lastAttemptAt *time.Time
+	nextRefreshAt *time.Time
+}
+
+func parseOllamaSnapshotTimes(raw sql.NullString) ollamaSnapshotTimes {
+	out := ollamaSnapshotTimes{}
+	if !raw.Valid {
+		return out
+	}
+	trimmed := strings.TrimSpace(raw.String)
+	if trimmed == "" || trimmed == "null" {
+		return out
+	}
+	var doc struct {
+		Status        string `json:"status"`
+		FetchedAt     string `json:"fetched_at"`
+		LastAttemptAt string `json:"last_attempt_at"`
+		NextRefreshAt string `json:"next_refresh_at"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return out
+	}
+	out.status = doc.Status
+	parse := func(value string) *time.Time {
+		if value == "" {
+			return nil
+		}
+		ts, err := time.Parse(time.RFC3339Nano, value)
+		if err != nil {
+			return nil
+		}
+		ts = ts.UTC()
+		return &ts
+	}
+	out.fetchedAt = parse(doc.FetchedAt)
+	out.lastAttemptAt = parse(doc.LastAttemptAt)
+	out.nextRefreshAt = parse(doc.NextRefreshAt)
+	return out
+}
+
+// ollamaDueCandidate 携带 SQL 版 due_class/due_at 排序键的 Go 等价物。
+type ollamaDueCandidate struct {
+	id       int64
+	apiKey   string
+	dueClass int
+	dueAt    *time.Time
+}
+
+// evaluateOllamaDueCandidate 复刻 PG 版 timed/candidates 两个 CTE 的判定逻辑
+// （规则与 service.ollamaCloudUsageAutoRefreshDueAt 保持一致）：
+//   - 快照缺失/非法、状态未知、必需时间缺失 → dueClass 0（fail-open，立即到期）
+//   - ok：有晚于 fetched_at 的活动；due_at = max(min(lastUsed+debounce, fetched+maxWait), fetched+minFetch)
+//   - failed/unauthorized：有晚于 last_attempt 的活动；due_at = max(min(...), next_refresh_at)
 //
-// The value is rewritten twice before it reaches jsonpath:
-//  1. Sub-second precision beyond 6 digits is truncated, because .datetime()
-//     rejects more than microsecond resolution while Go emits 9 digits.
-//  2. A trailing "Z" is rewritten to "+00:00". jsonpath .datetime() only learned
-//     to accept the ISO-8601 "Z" designator in PostgreSQL 17, and every timestamp
-//     this service writes is UTC (hence "Z"). Without this rewrite the parse
-//     silently yields NULL on PostgreSQL <= 16, which makes every due column NULL
-//     and collapses ListDueOllamaCloudUsageAccounts into its fail-open branch.
-//
-// jsonpath (rather than a direct ::timestamptz cast) is required so that values
-// passing the shape regex but naming an impossible date (e.g. 2026-02-30) fail
-// open to NULL instead of aborting the whole query.
-func ollamaCloudUsageParseRFC3339SQL(expression string) string {
-	return `CASE
-		WHEN ` + expression + ` IS NULL THEN NULL
-		WHEN ` + expression + ` ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
-			THEN jsonb_path_query_first_tz(
-				to_jsonb(regexp_replace(
-					regexp_replace(
-						` + expression + `,
-						'(\.[0-9]{6})[0-9]+(Z|[+-][0-9]{2}:[0-9]{2})$',
-						'\1\2'
-					),
-					'Z$',
-					'+00:00'
-				)),
-				'$.datetime()', '{}'::jsonb, true
-			) #>> '{}'
-		ELSE NULL
-	END`
+// 返回 ok=false 表示未到期（SQL 中 due_class IS NULL 被过滤）。
+func evaluateOllamaDueCandidate(
+	snapshot ollamaSnapshotTimes,
+	snapshotMissing bool,
+	groupLastUsedAt *time.Time,
+	now time.Time,
+	debounce, maxWait time.Duration,
+) (dueClass int, dueAt *time.Time, ok bool) {
+	var activityDueAt *time.Time
+	switch snapshot.status {
+	case service.OllamaCloudUsageStatusOK:
+		if snapshot.fetchedAt != nil && groupLastUsedAt != nil && groupLastUsedAt.After(*snapshot.fetchedAt) {
+			due := minTime(groupLastUsedAt.Add(debounce), snapshot.fetchedAt.Add(maxWait))
+			if floor := snapshot.fetchedAt.Add(service.OllamaCloudUsageMinFetchInterval); due.Before(floor) {
+				due = floor
+			}
+			dueCopy := due
+			activityDueAt = &dueCopy
+		}
+	case service.OllamaCloudUsageStatusFailed, service.OllamaCloudUsageStatusUnauthorized:
+		if snapshot.lastAttemptAt != nil && groupLastUsedAt != nil && groupLastUsedAt.After(*snapshot.lastAttemptAt) {
+			due := minTime(groupLastUsedAt.Add(debounce), snapshot.lastAttemptAt.Add(maxWait))
+			if snapshot.nextRefreshAt != nil && snapshot.nextRefreshAt.After(due) {
+				due = *snapshot.nextRefreshAt
+			}
+			dueCopy := due
+			activityDueAt = &dueCopy
+		}
+	}
+
+	switch {
+	case snapshotMissing || snapshot.status == "" ||
+		(snapshot.status != service.OllamaCloudUsageStatusOK &&
+			snapshot.status != service.OllamaCloudUsageStatusFailed &&
+			snapshot.status != service.OllamaCloudUsageStatusUnauthorized):
+		return 0, activityDueAt, true
+	case snapshot.status == service.OllamaCloudUsageStatusOK && snapshot.fetchedAt == nil:
+		return 0, activityDueAt, true
+	case (snapshot.status == service.OllamaCloudUsageStatusFailed || snapshot.status == service.OllamaCloudUsageStatusUnauthorized) &&
+		snapshot.lastAttemptAt == nil:
+		return 0, activityDueAt, true
+	case activityDueAt != nil && !now.Before(*activityDueAt):
+		return 1, activityDueAt, true
+	default:
+		return 0, nil, false
+	}
+}
+
+func ollamaDueCandidateLess(a, b ollamaDueCandidate) bool {
+	if a.dueClass != b.dueClass {
+		return a.dueClass < b.dueClass
+	}
+	// NULLS FIRST
+	if (a.dueAt == nil) != (b.dueAt == nil) {
+		return a.dueAt == nil
+	}
+	if a.dueAt != nil && b.dueAt != nil && !a.dueAt.Equal(*b.dueAt) {
+		return a.dueAt.Before(*b.dueAt)
+	}
+	return a.id < b.id
 }
 
 // ListDueOllamaCloudUsageAccounts returns at most one truly-due activity-driven
 // candidate per exact API key. Due timing (debounce, max-wait, failure backoff)
-// is evaluated in SQL before LIMIT so non-due active groups cannot starve due ones.
+// is evaluated before LIMIT so non-due active groups cannot starve due ones.
 // Account.LastUsedAt is stamped with the group MAX(last_used_at) for a service
 // pure-function recheck against races between list and refresh.
 //
-// Rules mirror service.ollamaCloudUsageAutoRefreshDueAt (keep both in sync):
-//   - missing/invalid snapshot or times → fail-open first due
-//   - success: activity after fetched_at;
-//     due_at = GREATEST(LEAST(last_used+debounce, fetched+maxWait), fetched+minFetchInterval)
-//   - failed/unauthorized: activity after last_attempt; activity_due = LEAST(...);
-//     final due_at is not earlier than a valid next_refresh_at (invalid/missing fail-open)
+// SQLite 移植说明：PG 版在 SQL 内用 jsonpath datetime() + timestamptz 完成解析、
+// 比较与排序；SQLite 的时间函数无法解析驱动写入的时间格式，且没有 jsonpath，
+// 因此改为两次查询取回原始数据后在 Go 内完成相同的过滤/排序（数据量小，本地部署）。
 func (r *accountRepository) ListDueOllamaCloudUsageAccounts(
 	ctx context.Context,
 	now time.Time,
@@ -419,120 +566,103 @@ func (r *accountRepository) ListDueOllamaCloudUsageAccounts(
 	if maxWait <= 0 {
 		maxWait = time.Hour
 	}
-	debounceSeconds := debounce.Seconds()
-	maxWaitSeconds := maxWait.Seconds()
-	minFetchIntervalSeconds := service.OllamaCloudUsageMinFetchInterval.Seconds()
-	rows, err := r.sql.QueryContext(ctx, `
-		WITH eligible AS (
-			SELECT id,
-				credentials ->> 'api_key' AS api_key,
-				last_used_at,
-				extra -> 'ollama_cloud_usage_snapshot' AS snapshot
-			FROM accounts
-			WHERE deleted_at IS NULL
-				AND status = 'active'
-				AND `+ollamaCloudUsageEligibleSQL+`
-				AND jsonb_typeof(extra -> 'ollama_cloud_usage_session') = 'string'
-				AND extra @> '{"ollama_cloud_usage_auto_refresh": true}'::jsonb
-		), group_activity AS (
-			SELECT credentials ->> 'api_key' AS api_key,
-				MAX(last_used_at) AS group_last_used_at
-			FROM accounts
-			WHERE deleted_at IS NULL
-				AND `+ollamaCloudUsageEligibleSQL+`
-				AND jsonb_typeof(credentials -> 'api_key') = 'string'
-			GROUP BY credentials ->> 'api_key'
-		), joined AS (
-			SELECT e.id, e.api_key, e.snapshot, g.group_last_used_at,
-				e.snapshot #>> '{status}' AS status,
-				e.snapshot #>> '{fetched_at}' AS fetched_at,
-				e.snapshot #>> '{last_attempt_at}' AS last_attempt_at,
-				e.snapshot #>> '{next_refresh_at}' AS next_refresh_at
-			FROM eligible e
-			JOIN group_activity g ON g.api_key = e.api_key
-		), parsed AS MATERIALIZED (
-			SELECT id, api_key, snapshot, group_last_used_at, status,
-				`+ollamaCloudUsageParseRFC3339SQL("fetched_at")+` AS parsed_fetched_at,
-				`+ollamaCloudUsageParseRFC3339SQL("last_attempt_at")+` AS parsed_last_attempt_at,
-				`+ollamaCloudUsageParseRFC3339SQL("next_refresh_at")+` AS parsed_next_refresh_at
-			FROM joined
-		), timed AS (
-			SELECT *,
-				CASE
-					WHEN status = 'ok'
-						AND parsed_fetched_at IS NOT NULL
-						AND group_last_used_at IS NOT NULL
-						AND group_last_used_at > parsed_fetched_at::timestamptz
-					THEN GREATEST(
-						LEAST(
-							group_last_used_at + make_interval(secs => $2::double precision),
-							parsed_fetched_at::timestamptz + make_interval(secs => $3::double precision)
-						),
-						parsed_fetched_at::timestamptz + make_interval(secs => $5::double precision)
-					)
-					WHEN status IN ('failed', 'unauthorized')
-						AND parsed_last_attempt_at IS NOT NULL
-						AND group_last_used_at IS NOT NULL
-						AND group_last_used_at > parsed_last_attempt_at::timestamptz
-					THEN GREATEST(
-						LEAST(
-							group_last_used_at + make_interval(secs => $2::double precision),
-							parsed_last_attempt_at::timestamptz + make_interval(secs => $3::double precision)
-						),
-						COALESCE(parsed_next_refresh_at::timestamptz, '-infinity'::timestamptz)
-					)
-					ELSE NULL
-				END AS activity_due_at
-			FROM parsed
-		), candidates AS (
-			SELECT *,
-				CASE
-					WHEN snapshot IS NULL OR snapshot = 'null'::jsonb OR status IS NULL
-						OR status NOT IN ('ok', 'failed', 'unauthorized') THEN 0
-					WHEN status = 'ok' AND parsed_fetched_at IS NULL THEN 0
-					WHEN status IN ('failed', 'unauthorized') AND parsed_last_attempt_at IS NULL THEN 0
-					WHEN activity_due_at IS NOT NULL AND $1 >= activity_due_at THEN 1
-					ELSE NULL
-				END AS due_class,
-				activity_due_at AS due_at
-			FROM timed
-		), ranked AS (
-			SELECT id, api_key, group_last_used_at, due_class, due_at,
-				row_number() OVER (
-					PARTITION BY api_key
-					ORDER BY due_class,
-						due_at NULLS FIRST,
-						id
-				) AS group_rank
-			FROM candidates
-			WHERE due_class IS NOT NULL
-		)
-		SELECT id, group_last_used_at
-		FROM ranked
-		WHERE group_rank = 1
-		ORDER BY due_class, due_at NULLS FIRST, id
-		LIMIT $4
-	`, now.UTC(), debounceSeconds, maxWaitSeconds, limit, minFetchIntervalSeconds)
+
+	// 分组活动：每个精确 api_key 的 MAX(last_used_at)。
+	activityRows, err := r.sql.QueryContext(ctx, `
+		SELECT credentials ->> 'api_key', MAX(last_used_at)
+		FROM accounts
+		WHERE deleted_at IS NULL
+			AND `+ollamaCloudUsageEligibleSQL+`
+		GROUP BY credentials ->> 'api_key'
+	`)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-	type dueRow struct {
-		id            int64
-		groupLastUsed *time.Time
-	}
-	rowsOut := make([]dueRow, 0, limit)
-	ids := make([]int64, 0, limit)
-	for rows.Next() {
-		var row dueRow
-		if err := rows.Scan(&row.id, &row.groupLastUsed); err != nil {
+	groupLastUsed := make(map[string]*time.Time)
+	for activityRows.Next() {
+		var apiKey string
+		var rawLastUsed sql.NullString
+		if err := activityRows.Scan(&apiKey, &rawLastUsed); err != nil {
+			_ = activityRows.Close()
 			return nil, err
 		}
-		rowsOut = append(rowsOut, row)
-		ids = append(ids, row.id)
+		if rawLastUsed.Valid {
+			if ts, parseErr := parseSQLDriverTime(rawLastUsed.String); parseErr == nil {
+				groupLastUsed[apiKey] = &ts
+			}
+		}
 	}
-	if err := rows.Err(); err != nil {
+	if err := activityRows.Close(); err != nil {
 		return nil, err
+	}
+	if err := activityRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 候选：开启自动刷新且持有会话的账号。
+	candidateRows, err := r.sql.QueryContext(ctx, `
+		SELECT id, credentials ->> 'api_key', extra -> 'ollama_cloud_usage_snapshot'
+		FROM accounts
+		WHERE deleted_at IS NULL
+			AND status = 'active'
+			AND `+ollamaCloudUsageEligibleSQL+`
+			AND json_type(extra, '$.ollama_cloud_usage_session') = 'text'
+			AND json_type(extra, '$.ollama_cloud_usage_auto_refresh') = 'true'
+		ORDER BY id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	type candidateRow struct {
+		id       int64
+		apiKey   string
+		snapshot sql.NullString
+	}
+	candidates := make([]candidateRow, 0)
+	for candidateRows.Next() {
+		var row candidateRow
+		if err := candidateRows.Scan(&row.id, &row.apiKey, &row.snapshot); err != nil {
+			_ = candidateRows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, row)
+	}
+	if err := candidateRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := candidateRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Go 侧判定 + 每组取第一名（PG: row_number() OVER (PARTITION BY api_key ...)）。
+	bestByKey := make(map[string]ollamaDueCandidate)
+	for _, row := range candidates {
+		times := parseOllamaSnapshotTimes(row.snapshot)
+		snapshotMissing := !row.snapshot.Valid || strings.TrimSpace(row.snapshot.String) == "" || strings.TrimSpace(row.snapshot.String) == "null"
+		dueClass, dueAt, ok := evaluateOllamaDueCandidate(times, snapshotMissing, groupLastUsed[row.apiKey], now, debounce, maxWait)
+		if !ok {
+			continue
+		}
+		candidate := ollamaDueCandidate{id: row.id, apiKey: row.apiKey, dueClass: dueClass, dueAt: dueAt}
+		if best, exists := bestByKey[row.apiKey]; !exists || ollamaDueCandidateLess(candidate, best) {
+			bestByKey[row.apiKey] = candidate
+		}
+	}
+	ranked := make([]ollamaDueCandidate, 0, len(bestByKey))
+	for _, candidate := range bestByKey {
+		ranked = append(ranked, candidate)
+	}
+	sort.Slice(ranked, func(i, j int) bool { return ollamaDueCandidateLess(ranked[i], ranked[j]) })
+	if len(ranked) > limit {
+		ranked = ranked[:limit]
+	}
+	if len(ranked) == 0 {
+		return []service.Account{}, nil
+	}
+
+	ids := make([]int64, 0, len(ranked))
+	for _, candidate := range ranked {
+		ids = append(ids, candidate.id)
 	}
 	accounts, err := r.GetByIDs(ctx, ids)
 	if err != nil {
@@ -544,15 +674,15 @@ func (r *accountRepository) ListDueOllamaCloudUsageAccounts(
 			byID[account.ID] = account
 		}
 	}
-	result := make([]service.Account, 0, len(rowsOut))
-	for _, row := range rowsOut {
-		account := byID[row.id]
+	result := make([]service.Account, 0, len(ranked))
+	for _, candidate := range ranked {
+		account := byID[candidate.id]
 		if account == nil {
 			continue
 		}
 		// Stamp group MAX(last_used_at) for service due evaluation.
-		if row.groupLastUsed != nil {
-			ts := row.groupLastUsed.UTC()
+		if lastUsed := groupLastUsed[candidate.apiKey]; lastUsed != nil {
+			ts := lastUsed.UTC()
 			account.LastUsedAt = &ts
 		} else {
 			account.LastUsedAt = nil

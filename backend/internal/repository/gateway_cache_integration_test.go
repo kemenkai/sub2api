@@ -1,108 +1,144 @@
-//go:build integration
-
 package repository
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
 )
 
-type GatewayCacheSuite struct {
-	IntegrationRedisSuite
-	cache service.GatewayCache
+// 注：原文件基于真实 Redis（IntegrationRedisSuite）编写，缓存实现切换为进程内
+// 内存后改为直接实例化 NewGatewayCache(NewMemoryStore()) 测语义；
+// TTL 内省用例（rdb.TTL/AssertTTLWithin）因内存底座不提供 TTL 读取接口而移除。
+
+func TestGatewayCacheGetSessionAccountIDMissing(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	_, err := cache.GetSessionAccountID(context.Background(), 1, "nonexistent")
+	require.True(t, errors.Is(err, service.ErrStickySessionNotFound), "expected ErrStickySessionNotFound for missing session")
 }
 
-func (s *GatewayCacheSuite) SetupTest() {
-	s.IntegrationRedisSuite.SetupTest()
-	s.cache = NewGatewayCache(s.rdb)
-}
-
-func (s *GatewayCacheSuite) TestGetSessionAccountID_Missing() {
-	_, err := s.cache.GetSessionAccountID(s.ctx, 1, "nonexistent")
-	require.True(s.T(), errors.Is(err, service.ErrStickySessionNotFound), "expected ErrStickySessionNotFound for missing session")
-}
-
-func (s *GatewayCacheSuite) TestSetAndGetSessionAccountID() {
+func TestGatewayCacheSetAndGetSessionAccountID(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
 	sessionID := "s1"
 	accountID := int64(99)
 	groupID := int64(1)
-	sessionTTL := 1 * time.Minute
 
-	require.NoError(s.T(), s.cache.SetSessionAccountID(s.ctx, groupID, sessionID, accountID, sessionTTL), "SetSessionAccountID")
+	require.NoError(t, cache.SetSessionAccountID(ctx, groupID, sessionID, accountID, time.Minute), "SetSessionAccountID")
 
-	sid, err := s.cache.GetSessionAccountID(s.ctx, groupID, sessionID)
-	require.NoError(s.T(), err, "GetSessionAccountID")
-	require.Equal(s.T(), accountID, sid, "session id mismatch")
+	sid, err := cache.GetSessionAccountID(ctx, groupID, sessionID)
+	require.NoError(t, err, "GetSessionAccountID")
+	require.Equal(t, accountID, sid, "session id mismatch")
 }
 
-func (s *GatewayCacheSuite) TestSessionAccountID_TTL() {
-	sessionID := "s2"
-	accountID := int64(100)
-	groupID := int64(1)
-	sessionTTL := 1 * time.Minute
+func TestGatewayCacheSessionAccountIDGroupIsolation(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
 
-	require.NoError(s.T(), s.cache.SetSessionAccountID(s.ctx, groupID, sessionID, accountID, sessionTTL), "SetSessionAccountID")
+	require.NoError(t, cache.SetSessionAccountID(ctx, 1, "s", 100, time.Minute))
+	require.NoError(t, cache.SetSessionAccountID(ctx, 2, "s", 200, time.Minute))
 
-	sessionKey := buildSessionKey(groupID, sessionID)
-	ttl, err := s.rdb.TTL(s.ctx, sessionKey).Result()
-	require.NoError(s.T(), err, "TTL sessionKey after Set")
-	s.AssertTTLWithin(ttl, 1*time.Second, sessionTTL)
+	sid, err := cache.GetSessionAccountID(ctx, 1, "s")
+	require.NoError(t, err)
+	require.Equal(t, int64(100), sid)
+	sid, err = cache.GetSessionAccountID(ctx, 2, "s")
+	require.NoError(t, err)
+	require.Equal(t, int64(200), sid)
 }
 
-func (s *GatewayCacheSuite) TestRefreshSessionTTL() {
-	sessionID := "s3"
-	accountID := int64(101)
-	groupID := int64(1)
-	initialTTL := 1 * time.Minute
-	refreshTTL := 3 * time.Minute
+func TestGatewayCacheRefreshSessionTTL(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
 
-	require.NoError(s.T(), s.cache.SetSessionAccountID(s.ctx, groupID, sessionID, accountID, initialTTL), "SetSessionAccountID")
+	require.NoError(t, cache.SetSessionAccountID(ctx, 1, "s3", 101, time.Minute), "SetSessionAccountID")
+	require.NoError(t, cache.RefreshSessionTTL(ctx, 1, "s3", 3*time.Minute), "RefreshSessionTTL")
 
-	require.NoError(s.T(), s.cache.RefreshSessionTTL(s.ctx, groupID, sessionID, refreshTTL), "RefreshSessionTTL")
-
-	sessionKey := buildSessionKey(groupID, sessionID)
-	ttl, err := s.rdb.TTL(s.ctx, sessionKey).Result()
-	require.NoError(s.T(), err, "TTL after Refresh")
-	s.AssertTTLWithin(ttl, 1*time.Second, refreshTTL)
+	// 刷新后绑定关系仍可读
+	sid, err := cache.GetSessionAccountID(ctx, 1, "s3")
+	require.NoError(t, err)
+	require.Equal(t, int64(101), sid)
 }
 
-func (s *GatewayCacheSuite) TestRefreshSessionTTL_MissingKey() {
+func TestGatewayCacheRefreshSessionTTLMissingKey(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
 	// RefreshSessionTTL on a missing key should not error (no-op)
-	err := s.cache.RefreshSessionTTL(s.ctx, 1, "missing-session", 1*time.Minute)
-	require.NoError(s.T(), err, "RefreshSessionTTL on missing key should not error")
+	err := cache.RefreshSessionTTL(context.Background(), 1, "missing-session", time.Minute)
+	require.NoError(t, err, "RefreshSessionTTL on missing key should not error")
 }
 
-func (s *GatewayCacheSuite) TestDeleteSessionAccountID() {
-	sessionID := "openai:s4"
-	accountID := int64(102)
-	groupID := int64(1)
-	sessionTTL := 1 * time.Minute
+func TestGatewayCacheDeleteSessionAccountID(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
 
-	require.NoError(s.T(), s.cache.SetSessionAccountID(s.ctx, groupID, sessionID, accountID, sessionTTL), "SetSessionAccountID")
-	require.NoError(s.T(), s.cache.DeleteSessionAccountID(s.ctx, groupID, sessionID), "DeleteSessionAccountID")
+	require.NoError(t, cache.SetSessionAccountID(ctx, 1, "openai:s4", 102, time.Minute), "SetSessionAccountID")
+	require.NoError(t, cache.DeleteSessionAccountID(ctx, 1, "openai:s4"), "DeleteSessionAccountID")
 
-	_, err := s.cache.GetSessionAccountID(s.ctx, groupID, sessionID)
-	require.True(s.T(), errors.Is(err, service.ErrStickySessionNotFound), "expected ErrStickySessionNotFound after delete")
+	_, err := cache.GetSessionAccountID(ctx, 1, "openai:s4")
+	require.True(t, errors.Is(err, service.ErrStickySessionNotFound), "expected ErrStickySessionNotFound after delete")
 }
 
-func (s *GatewayCacheSuite) TestGetSessionAccountID_CorruptedValue() {
-	sessionID := "corrupted"
-	groupID := int64(1)
-	sessionKey := buildSessionKey(groupID, sessionID)
+func TestGatewayCacheGetSessionAccountIDCorruptedValue(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
 
-	// Set a non-integer value
-	require.NoError(s.T(), s.rdb.Set(s.ctx, sessionKey, "not-a-number", 1*time.Minute).Err(), "Set invalid value")
+	// 同包内直接写入非整数值
+	raw, ok := cache.(*gatewayCache)
+	require.True(t, ok)
+	raw.store.Set(buildSessionKey(1, "corrupted"), "not-a-number", time.Minute)
 
-	_, err := s.cache.GetSessionAccountID(s.ctx, groupID, sessionID)
-	require.Error(s.T(), err, "expected error for corrupted value")
-	require.False(s.T(), errors.Is(err, service.ErrStickySessionNotFound), "expected parsing error, not a miss")
+	_, err := cache.GetSessionAccountID(ctx, 1, "corrupted")
+	require.Error(t, err, "expected error for corrupted value")
+	require.False(t, errors.Is(err, service.ErrStickySessionNotFound), "expected parsing error, not a miss")
 }
 
-func TestGatewayCacheSuite(t *testing.T) {
-	suite.Run(t, new(GatewayCacheSuite))
+func TestGatewayCacheGrokVideoBilling(t *testing.T) {
+	cache := NewGatewayCache(NewMemoryStore())
+	ctx := context.Background()
+
+	// pending payload：写读往返
+	require.NoError(t, cache.SetGrokVideoPendingBilling(ctx, "req-1", []byte(`{"model":"grok-video"}`), time.Minute))
+	payload, err := cache.GetGrokVideoPendingBilling(ctx, "req-1")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"model":"grok-video"}`, string(payload))
+
+	// miss → nil, nil
+	payload, err = cache.GetGrokVideoPendingBilling(ctx, "req-missing")
+	require.NoError(t, err)
+	require.Nil(t, payload)
+
+	// 非法输入报错
+	require.Error(t, cache.SetGrokVideoPendingBilling(ctx, "", []byte("x"), time.Minute))
+	require.Error(t, cache.SetGrokVideoPendingBilling(ctx, "k", nil, time.Minute))
+
+	// billed claim：一次性消费（SETNX）
+	claimed, err := cache.ClaimGrokVideoBilled(ctx, "req-1", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	claimed, err = cache.ClaimGrokVideoBilled(ctx, "req-1", time.Minute)
+	require.NoError(t, err)
+	require.False(t, claimed, "second claim must lose")
+
+	// release 后可重新 claim（失败计费重试路径）
+	require.NoError(t, cache.ReleaseGrokVideoBilled(ctx, "req-1"))
+	claimed, err = cache.ClaimGrokVideoBilled(ctx, "req-1", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+}
+
+func TestGatewayCacheCyberSessionBlock(t *testing.T) {
+	cache, ok := NewGatewayCache(NewMemoryStore()).(service.CyberSessionBlockStore)
+	require.True(t, ok)
+	ctx := context.Background()
+
+	blocked, err := cache.IsCyberSessionBlocked(ctx, "sess-1")
+	require.NoError(t, err)
+	require.False(t, blocked)
+
+	require.NoError(t, cache.SetCyberSessionBlocked(ctx, "sess-1", time.Minute))
+	blocked, err = cache.IsCyberSessionBlocked(ctx, "sess-1")
+	require.NoError(t, err)
+	require.True(t, blocked)
 }

@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -18,10 +21,14 @@ type schedulerOutboxRepository struct {
 }
 
 type schedulerOutboxCleanupLease struct {
-	conn *sql.Conn
+	done *atomic.Bool
 }
 
 const schedulerOutboxDefaultCleanSize = 5000
+
+// schedulerOutboxCleanupMu 取代原 PG advisory lock：SQLite-only 本地部署为单进程，
+// 进程内互斥锁即可保证 cleanup 单运行者。
+var schedulerOutboxCleanupMu sync.Mutex
 
 func NewSchedulerOutboxRepository(db *sql.DB) service.SchedulerOutboxRepository {
 	return &schedulerOutboxRepository{db: db}
@@ -31,34 +38,29 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := r.db.QueryContext(ctx, `
-		WITH selected AS MATERIALIZED (
-			SELECT id, event_type, account_id, group_id, payload, created_at
-			FROM scheduler_outbox
-			WHERE id > $1
-			ORDER BY id ASC
-			LIMIT $2
-			FOR UPDATE
-		), released AS (
-			UPDATE scheduler_outbox AS o
-			SET dedup_key = NULL
-			FROM selected AS s
-			WHERE o.id = s.id
-				AND o.dedup_key IS NOT NULL
-			RETURNING o.id
-		)
-		SELECT s.id, s.event_type, s.account_id, s.group_id, s.payload, s.created_at
-		FROM selected AS s
-		CROSS JOIN (SELECT COUNT(*) FROM released) AS release_barrier
-		ORDER BY s.id ASC
-	`, afterID, limit)
+	// SQLite 不支持 CTE 内的数据修改语句（PG 的 WITH ... UPDATE ... RETURNING），
+	// 改为短事务内「SELECT → UPDATE 释放 dedup_key」两步；SQLite 单写者串行化，
+	// 语义与原 FOR UPDATE 版本等价。
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		_ = rows.Close()
+		_ = tx.Rollback()
 	}()
 
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, event_type, account_id, group_id, payload, created_at
+		FROM scheduler_outbox
+		WHERE id > $1
+		ORDER BY id ASC
+		LIMIT $2
+	`, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	selectedIDs := make([]int64, 0, limit)
 	events := make([]service.SchedulerOutboxEvent, 0, limit)
 	for rows.Next() {
 		var (
@@ -68,8 +70,10 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 			event      service.SchedulerOutboxEvent
 		)
 		if err := rows.Scan(&event.ID, &event.EventType, &accountID, &groupID, &payloadRaw, &event.CreatedAt); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
+		selectedIDs = append(selectedIDs, event.ID)
 		if accountID.Valid {
 			v := accountID.Int64
 			event.AccountID = &v
@@ -88,6 +92,30 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	// 释放已选中行的 dedup_key，允许后续相同事件重新入队。
+	if len(selectedIDs) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(selectedIDs)), ",")
+		args := make([]any, 0, len(selectedIDs))
+		for _, id := range selectedIDs {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE scheduler_outbox
+			SET dedup_key = NULL
+			WHERE dedup_key IS NOT NULL
+				AND id IN (`+placeholders+`)
+		`, args...); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return events, nil
@@ -126,23 +154,24 @@ func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, wate
 	if limit <= 0 {
 		limit = schedulerOutboxDefaultCleanSize
 	}
-	// created_at < NOW() - INTERVAL '10 seconds' 防御 PG 序列号在事务内提前分配但
-	// 提交延迟的竞争：若某 Tx 在 watermark 推进前持有 id=N（未提交），watermark
-	// 跨过 N 后该 Tx 才提交，此时 row N 已经"低于 watermark"但从未被 poll；10s
-	// 宽限期让此类慢事务有机会提交后被消费，再被 cleanup 删除。
+	// created_at < 当前时间 - 10s 防御序列号在事务内提前分配但提交延迟的竞争：
+	// 若某 Tx 在 watermark 推进前持有 id=N（未提交），watermark 跨过 N 后该 Tx 才提交，
+	// 此时 row N 已经"低于 watermark"但从未被 poll；10s 宽限期让此类慢事务有机会
+	// 提交后被消费，再被 cleanup 删除。
+	// SQLite 不支持 DELETE ... USING，改为 WHERE id IN (子查询)；created_at 由
+	// CURRENT_TIMESTAMP 默认值写入（'YYYY-MM-DD HH:MM:SS'），参数用同格式文本比较。
+	cutoff := time.Now().UTC().Add(-10 * time.Second).Format("2006-01-02 15:04:05")
 	result, err := r.db.ExecContext(ctx, `
-		WITH doomed AS (
+		DELETE FROM scheduler_outbox
+		WHERE id IN (
 			SELECT id
 			FROM scheduler_outbox
 			WHERE id <= $1
-				AND created_at < NOW() - INTERVAL '10 seconds'
+				AND created_at < $2
 			ORDER BY id ASC
-			LIMIT $2
+			LIMIT $3
 		)
-		DELETE FROM scheduler_outbox o
-		USING doomed d
-		WHERE o.id = d.id
-	`, watermark, limit)
+	`, watermark, cutoff, limit)
 	if err != nil {
 		return 0, err
 	}
@@ -150,32 +179,17 @@ func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, wate
 }
 
 func (r *schedulerOutboxRepository) TryAcquireCleanupLock(ctx context.Context) (service.SchedulerOutboxCleanupLease, bool, error) {
-	conn, err := r.db.Conn(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-
-	var acquired bool
-	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext('scheduler_outbox_cleanup'))").Scan(&acquired); err != nil {
-		_ = conn.Close()
-		return nil, false, err
-	}
-	if !acquired {
-		_ = conn.Close()
+	if !schedulerOutboxCleanupMu.TryLock() {
 		return nil, false, nil
 	}
-	return &schedulerOutboxCleanupLease{conn: conn}, true, nil
+	return &schedulerOutboxCleanupLease{done: &atomic.Bool{}}, true, nil
 }
 
 func (l *schedulerOutboxCleanupLease) Release() {
-	if l == nil || l.conn == nil {
+	if l == nil || l.done == nil || !l.done.CompareAndSwap(false, true) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = l.conn.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext('scheduler_outbox_cleanup'))")
-	_ = l.conn.Close()
-	l.conn = nil
+	schedulerOutboxCleanupMu.Unlock()
 }
 
 func enqueueSchedulerOutbox(ctx context.Context, exec sqlExecutor, eventType string, accountID *int64, groupID *int64, payload any) error {
@@ -235,4 +249,62 @@ func schedulerOutboxEventSupportsDedup(eventType string) bool {
 	default:
 		return false
 	}
+}
+
+// openaiLongContextBillingEnabledKey 须与 service.openAILongContextBillingEnabledKey 保持一致
+// （service 包未导出该常量）。
+const openaiLongContextBillingEnabledKey = "openai_long_context_billing_enabled"
+
+// propagateOpenAILongContextBillingToShadows 是原 PG 迁移 175 的
+// accounts_propagate_openai_long_context_billing_extra 触发器的 Go 层移植：
+// openai 母账号的长上下文计费开关变化后，同步到其全部 spark 影子账号
+// （parent_account_id = 母账号 AND platform='openai' AND quota_dimension='spark'），
+// 并对值实际发生变化的影子账号补发 account_changed outbox 事件。
+// 条件更新（IS NOT）保证幂等：无变化的影子不会被触碰、不会重复发事件。
+func propagateOpenAILongContextBillingToShadows(ctx context.Context, exec sqlExecutor, parentID int64, enabled bool) error {
+	if exec == nil {
+		return nil
+	}
+	jsonValue := "false"
+	intValue := 0
+	if enabled {
+		jsonValue = "true"
+		intValue = 1
+	}
+	rows, err := exec.QueryContext(ctx, `
+		UPDATE accounts
+		SET extra = json_set(COALESCE(extra, '{}'), '$.`+openaiLongContextBillingEnabledKey+`', json($1)),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE parent_account_id = $2
+		  AND platform = 'openai'
+		  AND quota_dimension = 'spark'
+		  AND deleted_at IS NULL
+		  AND json_extract(COALESCE(extra, '{}'), '$.`+openaiLongContextBillingEnabledKey+`') IS NOT $3
+		RETURNING id
+	`, jsonValue, parentID, intValue)
+	if err != nil {
+		return err
+	}
+	shadowIDs := make([]int64, 0, 1)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		shadowIDs = append(shadowIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range shadowIDs {
+		if err := enqueueSchedulerOutbox(ctx, exec, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -408,7 +408,7 @@ func TestPromptAuditServiceConfirmationKeepsPostPreviewEventsAndConcurrentDelete
 		require.NoError(t, err)
 	}
 	service := &PromptService{
-		config: &fakeConfigStore{}, repo: repo, payload: NewRedisPayloadStore(nil), clock: fixedClock{now: now},
+		config: &fakeConfigStore{}, repo: repo, payload: NewRedisPayloadStore(), clock: fixedClock{now: now},
 	}
 	preview, err := service.PreviewDelete(ctx, filter, 77)
 	require.NoError(t, err)

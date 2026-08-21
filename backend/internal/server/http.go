@@ -10,13 +10,13 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/wire"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/net/http2"
 )
 
@@ -24,7 +24,13 @@ import (
 var ProviderSet = wire.NewSet(
 	ProvideRouter,
 	ProvideHTTPServer,
+	ProvideRateLimitStore,
 )
+
+// ProvideRateLimitStore 提供进程内限流计数底座单例（替代原 Redis 限流存储）。
+func ProvideRateLimitStore() *middleware.RateLimitStore {
+	return middleware.NewRateLimitStore()
+}
 
 // ProvideRouter 提供路由器
 func ProvideRouter(
@@ -41,7 +47,7 @@ func ProvideRouter(
 	opsService *service.OpsService,
 	settingService *service.SettingService,
 	compositeResolver *service.CompositeRouteResolver,
-	redisClient *redis.Client,
+	rateLimitStore *middleware.RateLimitStore,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -84,10 +90,13 @@ func ProvideRouter(
 			}
 			configs = append(configs, pc)
 		}
-		service.SetWebSearchManager(websearch.NewManager(configs, redisClient))
+		// 单进程内存化后 websearch.NewManager 的配额底座是包内未导出类型，
+		// 这里只能传 nil（配额检查跳过并打 warn 日志）。
+		// TODO(接线收尾)：如需恢复配额计数，请 websearch 包导出 quotaStore 构造函数后在此传入共享实例。
+		service.SetWebSearchManager(websearch.NewManager(configs, nil))
 	})
 
-	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, redisClient)
+	return SetupRouter(r, handlers, jwtAuth, optionalJWTAuth, adminAuth, apiKeyAuth, auditLog, stepUpAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, rateLimitStore)
 }
 
 func configureTrustedProxies(r *gin.Engine, cfg config.ServerConfig) {

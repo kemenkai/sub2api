@@ -16,11 +16,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
 	"github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 
-	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 )
 
@@ -250,6 +248,25 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	// 同时显式设置 updated_at，避免二次查询带来的并发可见性问题。
 	client := clientFromContext(ctx, r.client)
 	now := time.Now()
+
+	// PG 触发器 trg_api_keys_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// key/status/deleted_at/user_id/group_id/ip_whitelist/ip_blacklist/expires_at
+	// 变化会失效认证快照。本方法只可能改其中 status/group_id/expires_at/ip 规则，
+	// 仅在这些字段出现在掩码里时才需要先读旧值做精确比对。
+	var oldKey *dbent.APIKey
+	if fields.Status || fields.GroupID || fields.ExpiresAt || fields.IPRules {
+		old, err := client.APIKey.Query().
+			Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
+			Only(ctx)
+		if err != nil {
+			if dbent.IsNotFound(err) {
+				return service.ErrAPIKeyNotFound
+			}
+			return err
+		}
+		oldKey = old
+	}
+
 	builder := client.APIKey.Update().
 		Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
 		SetUpdatedAt(now)
@@ -334,14 +351,79 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return service.ErrAPIKeyNotFound
 	}
 
+	// 认证快照失效：新值与旧值确实不同才 enqueue（对应触发器的 IS DISTINCT FROM 守卫）。
+	if oldKey != nil && apiKeyAuthSnapshotFieldsChanged(oldKey, key, fields) {
+		if err := enqueueAuthCacheInvalidation(ctx, txAwareSQLExecutor(ctx, r.sql, client), []string{oldKey.Key}); err != nil {
+			return err
+		}
+	}
+
 	// 使用同一时间戳回填，避免并发删除导致二次查询失败。
 	key.UpdatedAt = now
 	return nil
 }
 
+// apiKeyAuthSnapshotFieldsChanged 对应迁移 184 触发器的列级比对（仅限 Update 掩码
+// 可触达的列：status/group_id/expires_at/ip_whitelist/ip_blacklist）。
+func apiKeyAuthSnapshotFieldsChanged(old *dbent.APIKey, newKey *service.APIKey, fields service.APIKeyUpdateFields) bool {
+	if fields.Status && old.Status != newKey.Status {
+		return true
+	}
+	if fields.GroupID {
+		var newGroupID int64
+		if newKey.GroupID != nil {
+			newGroupID = *newKey.GroupID
+		}
+		var oldGroupID int64
+		if old.GroupID != nil {
+			oldGroupID = *old.GroupID
+		}
+		if oldGroupID != newGroupID {
+			return true
+		}
+	}
+	if fields.ExpiresAt && !timePtrEqual(old.ExpiresAt, newKey.ExpiresAt) {
+		return true
+	}
+	if fields.IPRules {
+		if !stringSliceEqual(old.IPWhitelist, newKey.IPWhitelist) || !stringSliceEqual(old.IPBlacklist, newKey.IPBlacklist) {
+			return true
+		}
+	}
+	return false
+}
+
+func timePtrEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(*b)
+}
+
+func stringSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {
 	// 存在唯一键约束 生成tombstone key 用来释放原key，长度远小于 128，满足 schema 限制
 	tombstoneKey := fmt.Sprintf("__deleted__%d__%d", id, time.Now().UnixNano())
+	// PG 触发器 trg_api_keys_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// key 变更 + deleted_at 置位需失效旧 key 的认证快照，先取旧 key。
+	var oldKey string
+	if r.sql != nil {
+		keyErr := scanSingleRow(ctx, r.sql, `SELECT key FROM api_keys WHERE id = $1 AND deleted_at IS NULL`, []any{id}, &oldKey)
+		if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
+			return keyErr
+		}
+	}
 	// 显式软删除：避免依赖 Hook 行为，确保 deleted_at 一定被设置。
 	affected, err := r.client.APIKey.Update().
 		Where(apikey.IDEQ(id), apikey.DeletedAtIsNil()).
@@ -365,6 +447,9 @@ func (r *apiKeyRepository) Delete(ctx context.Context, id int64) error {
 			return nil
 		}
 		return service.ErrAPIKeyNotFound
+	}
+	if oldKey != "" {
+		return enqueueAuthCacheInvalidation(ctx, txAwareSQLExecutor(ctx, r.sql, r.client), []string{oldKey})
 	}
 	return nil
 }
@@ -400,10 +485,18 @@ func (r *apiKeyRepository) DeleteWithAudit(ctx context.Context, id int64) error 
 }
 
 func (r *apiKeyRepository) deleteWithTombstone(ctx context.Context, exec *dbent.Client, id int64, tombstoneKey string) error {
+	// PG 触发器 trg_api_keys_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// tombstone 会改 key 并置 deleted_at，需失效旧 key 的认证快照。
+	var oldKey string
+	keyErr := scanSingleRow(ctx, exec, `SELECT key FROM api_keys WHERE id = $1 AND deleted_at IS NULL`, []any{id}, &oldKey)
+	if keyErr != nil && !errors.Is(keyErr, sql.ErrNoRows) {
+		return keyErr
+	}
+	now := time.Now()
 	res, err := exec.ExecContext(ctx, `
 		UPDATE api_keys
-		SET key = $1, deleted_at = NOW(), updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL`, tombstoneKey, id)
+		SET key = $1, deleted_at = $3, updated_at = $3
+		WHERE id = $2 AND deleted_at IS NULL`, tombstoneKey, id, now)
 	if err != nil {
 		return err
 	}
@@ -423,6 +516,9 @@ func (r *apiKeyRepository) deleteWithTombstone(ctx context.Context, exec *dbent.
 			return nil
 		}
 		return service.ErrAPIKeyNotFound
+	}
+	if oldKey != "" {
+		return enqueueAuthCacheInvalidation(ctx, exec, []string{oldKey})
 	}
 	return nil
 }
@@ -555,22 +651,8 @@ func (r *apiKeyRepository) latestUsageLogIPs(ctx context.Context, apiKeyIDs []in
 }
 
 func latestUsageLogIPsQuery(apiKeyIDs []int64, dialectName string) (string, []any) {
-	if dialectName == dialect.Postgres {
-		// Keep each key lookup bounded to one ordered index probe instead of ranking its full history.
-		return `
-		SELECT requested.api_key_id, latest.ip_address
-		FROM unnest($1::bigint[]) AS requested(api_key_id)
-		CROSS JOIN LATERAL (
-			SELECT ul.ip_address
-			FROM usage_logs AS ul
-			WHERE ul.api_key_id = requested.api_key_id
-				AND ul.ip_address IS NOT NULL
-				AND ul.ip_address <> ''
-			ORDER BY ul.created_at DESC, ul.id DESC
-			LIMIT 1
-		) AS latest`, []any{pq.Array(apiKeyIDs)}
-	}
-
+	// SQLite：每个 key 一条有序索引探针的 LATERAL 写法不可用，
+	// 用窗口函数取每个 key 最新一条带 IP 的用量日志。
 	placeholders := make([]string, len(apiKeyIDs))
 	args := make([]any, len(apiKeyIDs))
 	for i, id := range apiKeyIDs {
@@ -704,21 +786,49 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 
 // ClearGroupIDByGroupID 将指定分组的所有 API Key 的 group_id 设为 nil
 func (r *apiKeyRepository) ClearGroupIDByGroupID(ctx context.Context, groupID int64) (int64, error) {
-	n, err := r.client.APIKey.Update().
+	// PG 触发器（迁移 184）：group_id 变化失效受影响 key 的认证快照。
+	keys, err := r.ListKeysByGroupID(ctx, groupID)
+	if err != nil {
+		return 0, err
+	}
+	client := clientFromContext(ctx, r.client)
+	n, err := client.APIKey.Update().
 		Where(apikey.GroupIDEQ(groupID), apikey.DeletedAtIsNil()).
 		ClearGroupID().
 		Save(ctx)
-	return int64(n), err
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 && len(keys) > 0 {
+		if err := enqueueAuthCacheInvalidation(ctx, txAwareSQLExecutor(ctx, r.sql, client), keys); err != nil {
+			return 0, err
+		}
+	}
+	return int64(n), nil
 }
 
 // UpdateGroupIDByUserAndGroup 将用户下绑定 oldGroupID 的所有 Key 迁移到 newGroupID
 func (r *apiKeyRepository) UpdateGroupIDByUserAndGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (int64, error) {
+	// PG 触发器（迁移 184）：group_id 变化失效受影响 key 的认证快照。
+	exec := txAwareSQLExecutor(ctx, r.sql, r.client)
+	oldKeys, err := selectActiveAPIKeyStrings(ctx, exec, "user_id = $1 AND group_id = $2", userID, oldGroupID)
+	if err != nil {
+		return 0, err
+	}
 	client := clientFromContext(ctx, r.client)
 	n, err := client.APIKey.Update().
 		Where(apikey.UserIDEQ(userID), apikey.GroupIDEQ(oldGroupID), apikey.DeletedAtIsNil()).
 		SetGroupID(newGroupID).
 		Save(ctx)
-	return int64(n), err
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 && len(oldKeys) > 0 {
+		if err := enqueueAuthCacheInvalidation(ctx, exec, oldKeys); err != nil {
+			return 0, err
+		}
+	}
+	return int64(n), nil
 }
 
 // CountByGroupID 获取分组的 API Key 数量
@@ -775,17 +885,24 @@ func (r *apiKeyRepository) IncrementQuotaUsedAndGetState(ctx context.Context, id
 				WHEN quota > 0 AND quota_used + $1 >= quota THEN $2
 				ELSE status
 			END,
-			updated_at = NOW()
+			updated_at = $4
 		WHERE id = $3 AND deleted_at IS NULL
 		RETURNING quota_used, quota, key, status
 	`
 
 	state := &service.APIKeyQuotaUsageState{}
-	if err := scanSingleRow(ctx, r.sql, query, []any{amount, service.StatusAPIKeyQuotaExhausted, id}, &state.QuotaUsed, &state.Quota, &state.Key, &state.Status); err != nil {
+	if err := scanSingleRow(ctx, r.sql, query, []any{amount, service.StatusAPIKeyQuotaExhausted, id, time.Now()}, &state.QuotaUsed, &state.Quota, &state.Key, &state.Status); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, service.ErrAPIKeyNotFound
 		}
 		return nil, err
+	}
+	// PG 触发器（迁移 184）：status 变为 quota_exhausted 需失效认证快照。
+	// 已耗尽状态下该方法的调用极少（准入层已拦截），重复 enqueue 幂等无害。
+	if state.Status == service.StatusAPIKeyQuotaExhausted && state.Key != "" {
+		if err := enqueueAuthCacheInvalidation(ctx, r.sql, []string{state.Key}); err != nil {
+			return nil, err
+		}
 	}
 	return state, nil
 }
@@ -807,34 +924,41 @@ func (r *apiKeyRepository) UpdateLastUsed(ctx context.Context, id int64, usedAt 
 
 // IncrementRateLimitUsage atomically increments all rate limit usage counters and initializes
 // window start times via COALESCE if not already set.
+//
+// SQLite 移植说明：窗口列由 Go/ent 以 time.Time 文本格式写入，SQL 的 INTERVAL/date_trunc
+// 无法在 SQL 层解析该格式，因此窗口边界全部由 Go 计算后以参数绑定（格式与列一致）。
 func (r *apiKeyRepository) IncrementRateLimitUsage(ctx context.Context, id int64, cost float64) error {
+	now := time.Now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	_, err := r.sql.ExecContext(ctx, `
 		UPDATE api_keys SET
-			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start + INTERVAL '5 hours' <= NOW() THEN $1 ELSE usage_5h + $1 END,
-			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start + INTERVAL '24 hours' <= NOW() THEN $1 ELSE usage_1d + $1 END,
-			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start + INTERVAL '7 days' <= NOW() THEN $1 ELSE usage_7d + $1 END,
-			window_5h_start = CASE WHEN window_5h_start IS NULL OR window_5h_start + INTERVAL '5 hours' <= NOW() THEN NOW() ELSE window_5h_start END,
-			window_1d_start = CASE WHEN window_1d_start IS NULL OR window_1d_start + INTERVAL '24 hours' <= NOW() THEN date_trunc('day', NOW()) ELSE window_1d_start END,
-			window_7d_start = CASE WHEN window_7d_start IS NULL OR window_7d_start + INTERVAL '7 days' <= NOW() THEN date_trunc('day', NOW()) ELSE window_7d_start END,
-			updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL`,
-		cost, id)
+			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start <= $3 THEN $1 ELSE usage_5h + $1 END,
+			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start <= $4 THEN $1 ELSE usage_1d + $1 END,
+			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start <= $5 THEN $1 ELSE usage_7d + $1 END,
+			window_5h_start = CASE WHEN window_5h_start IS NULL OR window_5h_start <= $3 THEN $2 ELSE window_5h_start END,
+			window_1d_start = CASE WHEN window_1d_start IS NULL OR window_1d_start <= $4 THEN $6 ELSE window_1d_start END,
+			window_7d_start = CASE WHEN window_7d_start IS NULL OR window_7d_start <= $5 THEN $6 ELSE window_7d_start END,
+			updated_at = $2
+		WHERE id = $7 AND deleted_at IS NULL`,
+		cost, now, now.Add(-5*time.Hour), now.Add(-24*time.Hour), now.Add(-7*24*time.Hour), dayStart, id)
 	return err
 }
 
 // ResetRateLimitWindows resets expired rate limit windows atomically.
 func (r *apiKeyRepository) ResetRateLimitWindows(ctx context.Context, id int64) error {
+	now := time.Now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	_, err := r.sql.ExecContext(ctx, `
 		UPDATE api_keys SET
-			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start + INTERVAL '5 hours' <= NOW() THEN 0 ELSE usage_5h END,
-			window_5h_start = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start + INTERVAL '5 hours' <= NOW() THEN NOW() ELSE window_5h_start END,
-			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start + INTERVAL '24 hours' <= NOW() THEN 0 ELSE usage_1d END,
-			window_1d_start = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start + INTERVAL '24 hours' <= NOW() THEN date_trunc('day', NOW()) ELSE window_1d_start END,
-			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start + INTERVAL '7 days' <= NOW() THEN 0 ELSE usage_7d END,
-			window_7d_start = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start + INTERVAL '7 days' <= NOW() THEN date_trunc('day', NOW()) ELSE window_7d_start END,
-			updated_at = NOW()
-		WHERE id = $1 AND deleted_at IS NULL`,
-		id)
+			usage_5h = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start <= $2 THEN 0 ELSE usage_5h END,
+			window_5h_start = CASE WHEN window_5h_start IS NOT NULL AND window_5h_start <= $2 THEN $1 ELSE window_5h_start END,
+			usage_1d = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start <= $3 THEN 0 ELSE usage_1d END,
+			window_1d_start = CASE WHEN window_1d_start IS NOT NULL AND window_1d_start <= $3 THEN $4 ELSE window_1d_start END,
+			usage_7d = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start <= $5 THEN 0 ELSE usage_7d END,
+			window_7d_start = CASE WHEN window_7d_start IS NOT NULL AND window_7d_start <= $5 THEN $4 ELSE window_7d_start END,
+			updated_at = $1
+		WHERE id = $6 AND deleted_at IS NULL`,
+		now, now.Add(-5*time.Hour), now.Add(-24*time.Hour), dayStart, now.Add(-7*24*time.Hour), id)
 	return err
 }
 

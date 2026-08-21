@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,7 +14,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 type activeConfigSnapshot struct {
@@ -27,7 +25,6 @@ type activeConfigSnapshot struct {
 type ConfigManager struct {
 	db        *sql.DB
 	settings  service.SettingRepository
-	redis     *redis.Client
 	encryptor SecretEncryptor
 	clock     Clock
 	// encryptionKeyConfigured mirrors cfg.Totp.EncryptionKeyConfigured. With an
@@ -58,9 +55,9 @@ type ConfigManager struct {
 	wg          sync.WaitGroup
 }
 
-func NewConfigManager(db *sql.DB, settings service.SettingRepository, redisClient *redis.Client, encryptor service.SecretEncryptor, cfg *config.Config) *ConfigManager {
+func NewConfigManager(db *sql.DB, settings service.SettingRepository, encryptor service.SecretEncryptor, cfg *config.Config) *ConfigManager {
 	return &ConfigManager{
-		db: db, settings: settings, redis: redisClient, encryptor: encryptor, clock: realClock{},
+		db: db, settings: settings, encryptor: encryptor, clock: realClock{},
 		encryptionKeyConfigured: cfg != nil && cfg.Totp.EncryptionKeyConfigured,
 	}
 }
@@ -83,10 +80,6 @@ func (m *ConfigManager) Start(ctx context.Context) error {
 	}
 	m.wg.Add(1)
 	go m.refreshLoop(runCtx)
-	if m.redis != nil {
-		m.wg.Add(1)
-		go m.subscribeLoop(runCtx)
-	}
 	return loadErr
 }
 
@@ -250,17 +243,18 @@ func (m *ConfigManager) Save(ctx context.Context, req UpdateConfigRequest, actor
 	if req.ExpectedConfigVersion < 1 {
 		return PublicConfig{}, infraerrors.BadRequest("prompt_audit_expected_config_version_required", "必须提供有效的配置版本")
 	}
-	tx, err := m.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return PublicConfig{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, promptAuditConfigLockKey); err != nil {
-		return PublicConfig{}, err
-	}
+	// 原 pg_advisory_xact_lock + SELECT ... FOR UPDATE：SQLite 单写者串行化，
+	// 进程内互斥锁即可防止并发保存互相覆盖。
+	promptAuditConfigMu.Lock()
+	defer promptAuditConfigMu.Unlock()
 	current := DefaultStorageConfig()
 	var raw string
-	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1 FOR UPDATE`, SettingKeyPromptAuditConfig).Scan(&raw)
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, SettingKeyPromptAuditConfig).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PublicConfig{}, err
 	}
@@ -286,7 +280,7 @@ func (m *ConfigManager) Save(ctx context.Context, req UpdateConfigRequest, actor
 		return PublicConfig{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO settings (key,value,updated_at) VALUES ($1,$2,NOW())
+		INSERT INTO settings (key,value,updated_at) VALUES ($1,$2,CURRENT_TIMESTAMP)
 		ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at`,
 		SettingKeyPromptAuditConfig, string(rawNext)); err != nil {
 		return PublicConfig{}, err
@@ -316,13 +310,7 @@ func (m *ConfigManager) Save(ctx context.Context, req UpdateConfigRequest, actor
 	LogInfo(EventConfigUpdated, map[string]any{
 		"config_version": next.ConfigVersion, "status": "updated",
 	})
-	if m.redis != nil {
-		if err := m.redis.Publish(ctx, ConfigInvalidationChannel, strconv.FormatInt(next.ConfigVersion, 10)).Err(); err != nil {
-			LogWarn(EventConfigReloadDegraded, map[string]any{
-				"config_version": next.ConfigVersion, "status": "degraded", "error_code": "config_invalidation_publish_failed",
-			})
-		}
-	}
+	// 单进程部署：快照已在上方直接安装，原 Redis pub/sub 跨实例失效广播不再需要。
 	return PublicFromStorage(next, active.RiskControlEnabled, active.InvalidTokenEndpointIDs()), nil
 }
 
@@ -442,38 +430,6 @@ func (m *ConfigManager) refreshLoop(ctx context.Context) {
 		case <-ticker.C:
 			if err := m.Reload(ctx); err != nil {
 				LogWarn(EventConfigReloadDegraded, map[string]any{"status": "degraded", "error_code": "config_ttl_reload_failed"})
-			}
-		}
-	}
-}
-
-func (m *ConfigManager) subscribeLoop(ctx context.Context) {
-	defer m.wg.Done()
-	pubsub := m.redis.Subscribe(ctx, ConfigInvalidationChannel)
-	defer func() { _ = pubsub.Close() }()
-	channel := pubsub.Channel()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case message, ok := <-channel:
-			if !ok {
-				return
-			}
-			version, err := strconv.ParseInt(strings.TrimSpace(message.Payload), 10, 64)
-			if err != nil || version < 1 {
-				continue
-			}
-			m.expected.Store(version)
-			if err := m.Reload(ctx); err != nil {
-				// A newer published version failed to activate. Until reload
-				// succeeds, do not keep serving a potentially stale weaker mode.
-				if active, ok := m.Active(); !ok || active.ConfigVersion < version {
-					m.markConfigUntrusted()
-				}
-				LogWarn(EventConfigReloadDegraded, map[string]any{
-					"config_version": version, "status": "degraded", "error_code": "config_invalidation_reload_failed",
-				})
 			}
 		}
 	}

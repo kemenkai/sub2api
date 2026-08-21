@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -19,29 +18,30 @@ const (
 	totpAttemptsTTL       = 15 * time.Minute
 )
 
-// TotpCache implements service.TotpCache using Redis
+// TotpCache implements service.TotpCache using an in-process memory store.
+//
+// 单进程语义说明：原 Pipeline(INCR + EXPIRE) 的原子性由实例级互斥锁 +
+// memoryStore 保证；EXPIRE 每次都执行（滑动窗口），与原实现一致。
 type TotpCache struct {
-	rdb *redis.Client
+	store *memoryStore
+	mu    sync.Mutex // 序列化 attempts 计数器的读-改-写
 }
 
 // NewTotpCache creates a new TOTP cache
-func NewTotpCache(rdb *redis.Client) service.TotpCache {
-	return &TotpCache{rdb: rdb}
+func NewTotpCache(store *memoryStore) service.TotpCache {
+	return &TotpCache{store: store}
 }
 
 // GetSetupSession retrieves a TOTP setup session
 func (c *TotpCache) GetSetupSession(ctx context.Context, userID int64) (*service.TotpSetupSession, error) {
 	key := fmt.Sprintf("%s%d", totpSetupKeyPrefix, userID)
-	data, err := c.rdb.Get(ctx, key).Bytes()
-	if err != nil {
-		if err == redis.Nil {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get setup session: %w", err)
+	data, found := c.store.Get(key)
+	if !found {
+		return nil, nil
 	}
 
 	var session service.TotpSetupSession
-	if err := json.Unmarshal(data, &session); err != nil {
+	if err := json.Unmarshal([]byte(data), &session); err != nil {
 		return nil, fmt.Errorf("unmarshal setup session: %w", err)
 	}
 
@@ -56,32 +56,27 @@ func (c *TotpCache) SetSetupSession(ctx context.Context, userID int64, session *
 		return fmt.Errorf("marshal setup session: %w", err)
 	}
 
-	if err := c.rdb.Set(ctx, key, data, ttl).Err(); err != nil {
-		return fmt.Errorf("set setup session: %w", err)
-	}
-
+	c.store.Set(key, string(data), ttl)
 	return nil
 }
 
 // DeleteSetupSession deletes a TOTP setup session
 func (c *TotpCache) DeleteSetupSession(ctx context.Context, userID int64) error {
 	key := fmt.Sprintf("%s%d", totpSetupKeyPrefix, userID)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 // GetLoginSession retrieves a TOTP login session
 func (c *TotpCache) GetLoginSession(ctx context.Context, tempToken string) (*service.TotpLoginSession, error) {
 	key := totpLoginKeyPrefix + tempToken
-	data, err := c.rdb.Get(ctx, key).Bytes()
-	if err != nil {
-		if err == redis.Nil {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get login session: %w", err)
+	data, found := c.store.Get(key)
+	if !found {
+		return nil, nil
 	}
 
 	var session service.TotpLoginSession
-	if err := json.Unmarshal(data, &session); err != nil {
+	if err := json.Unmarshal([]byte(data), &session); err != nil {
 		return nil, fmt.Errorf("unmarshal login session: %w", err)
 	}
 
@@ -96,36 +91,26 @@ func (c *TotpCache) SetLoginSession(ctx context.Context, tempToken string, sessi
 		return fmt.Errorf("marshal login session: %w", err)
 	}
 
-	if err := c.rdb.Set(ctx, key, data, ttl).Err(); err != nil {
-		return fmt.Errorf("set login session: %w", err)
-	}
-
+	c.store.Set(key, string(data), ttl)
 	return nil
 }
 
 // DeleteLoginSession deletes a TOTP login session
 func (c *TotpCache) DeleteLoginSession(ctx context.Context, tempToken string) error {
 	key := totpLoginKeyPrefix + tempToken
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 // IncrementVerifyAttempts increments the verify attempt counter
 func (c *TotpCache) IncrementVerifyAttempts(ctx context.Context, userID int64) (int, error) {
 	key := fmt.Sprintf("%s%d", totpAttemptsKeyPrefix, userID)
 
-	// Use pipeline for atomic increment and set TTL
-	pipe := c.rdb.Pipeline()
-	incrCmd := pipe.Incr(ctx, key)
-	pipe.Expire(ctx, key, totpAttemptsTTL)
-
-	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, fmt.Errorf("increment verify attempts: %w", err)
-	}
-
-	count, err := incrCmd.Result()
-	if err != nil {
-		return 0, fmt.Errorf("get increment result: %w", err)
-	}
+	// 对应原 Pipeline(INCR + EXPIRE)：每次都刷新 TTL（滑动窗口）
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := c.store.GetInt(key) + 1
+	c.store.Set(key, itoa64(count), totpAttemptsTTL)
 
 	return int(count), nil
 }
@@ -133,20 +118,14 @@ func (c *TotpCache) IncrementVerifyAttempts(ctx context.Context, userID int64) (
 // GetVerifyAttempts gets the current verify attempt count
 func (c *TotpCache) GetVerifyAttempts(ctx context.Context, userID int64) (int, error) {
 	key := fmt.Sprintf("%s%d", totpAttemptsKeyPrefix, userID)
-	count, err := c.rdb.Get(ctx, key).Int()
-	if err != nil {
-		if err == redis.Nil {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("get verify attempts: %w", err)
-	}
-	return count, nil
+	return int(c.store.GetInt(key)), nil
 }
 
 // ClearVerifyAttempts clears the verify attempt counter
 func (c *TotpCache) ClearVerifyAttempts(ctx context.Context, userID int64) error {
 	key := fmt.Sprintf("%s%d", totpAttemptsKeyPrefix, userID)
-	return c.rdb.Del(ctx, key).Err()
+	c.store.Delete(key)
+	return nil
 }
 
 func totpStepUpKey(userID int64, sessionKey string) string {
@@ -155,17 +134,12 @@ func totpStepUpKey(userID int64, sessionKey string) string {
 
 // SetStepUpGrant 记录一次 step-up 验证通过（sudo 窗口），绑定用户+会话。
 func (c *TotpCache) SetStepUpGrant(ctx context.Context, userID int64, sessionKey string, ttl time.Duration) error {
-	return c.rdb.Set(ctx, totpStepUpKey(userID, sessionKey), "1", ttl).Err()
+	c.store.Set(totpStepUpKey(userID, sessionKey), "1", ttl)
+	return nil
 }
 
 // HasStepUpGrant 检查 step-up 授权是否仍在有效期内。
 func (c *TotpCache) HasStepUpGrant(ctx context.Context, userID int64, sessionKey string) (bool, error) {
-	_, err := c.rdb.Get(ctx, totpStepUpKey(userID, sessionKey)).Result()
-	if err != nil {
-		if err == redis.Nil {
-			return false, nil
-		}
-		return false, fmt.Errorf("get step-up grant: %w", err)
-	}
-	return true, nil
+	_, found := c.store.Get(totpStepUpKey(userID, sessionKey))
+	return found, nil
 }

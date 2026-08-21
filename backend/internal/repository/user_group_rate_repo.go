@@ -3,10 +3,11 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 type userGroupRateRepository struct {
@@ -66,11 +67,12 @@ func (r *userGroupRateRepository) GetByUserIDs(ctx context.Context, userIDs []in
 		return result, nil
 	}
 
+	inCondition, args := int64InCondition("user_id", uniqueIDs, nil)
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT user_id, group_id, rate_multiplier
 		FROM user_group_rate_multipliers
-		WHERE user_id = ANY($1) AND rate_multiplier IS NOT NULL
-	`, pq.Array(uniqueIDs))
+		WHERE `+inCondition+` AND rate_multiplier IS NOT NULL
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -177,9 +179,9 @@ func (r *userGroupRateRepository) SyncUserGroupRates(ctx context.Context, userID
 	if len(rates) == 0 {
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rate_multiplier = NULL, updated_at = NOW()
+			SET rate_multiplier = NULL, updated_at = $2
 			WHERE user_id = $1
-		`, userID); err != nil {
+		`, userID, time.Now()); err != nil {
 			return err
 		}
 		_, err := r.sql.ExecContext(ctx,
@@ -201,37 +203,46 @@ func (r *userGroupRateRepository) SyncUserGroupRates(ctx context.Context, userID
 	}
 
 	if len(clearGroupIDs) > 0 {
+		clearCondition, clearArgs := int64InCondition("group_id", clearGroupIDs, []any{userID, time.Now()})
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rate_multiplier = NULL, updated_at = NOW()
-			WHERE user_id = $1 AND group_id = ANY($2)
-		`, userID, pq.Array(clearGroupIDs)); err != nil {
+			SET rate_multiplier = NULL, updated_at = $2
+			WHERE user_id = $1 AND `+clearCondition, clearArgs...); err != nil {
 			return err
 		}
+		deleteCondition, deleteArgs := int64InCondition("group_id", clearGroupIDs, []any{userID})
 		if _, err := r.sql.ExecContext(ctx,
-			`DELETE FROM user_group_rate_multipliers WHERE user_id = $1 AND group_id = ANY($2) AND rate_multiplier IS NULL AND rpm_override IS NULL`,
-			userID, pq.Array(clearGroupIDs)); err != nil {
+			`DELETE FROM user_group_rate_multipliers WHERE user_id = $1 AND `+deleteCondition+` AND rate_multiplier IS NULL AND rpm_override IS NULL`,
+			deleteArgs...); err != nil {
 			return err
 		}
 	}
 
 	if len(upsertGroupIDs) > 0 {
 		now := time.Now()
-		_, err := r.sql.ExecContext(ctx, `
+		// PG 原版用 unnest($3::bigint[], $4::double precision[]) 数组展开；
+		// SQLite 改写为多行 VALUES 子查询（列名固定为 column1/column2）。
+		var sb strings.Builder
+		_, _ = sb.WriteString(`
 			INSERT INTO user_group_rate_multipliers (user_id, group_id, rate_multiplier, created_at, updated_at)
-			SELECT
-				$1::bigint,
-				data.group_id,
-				data.rate_multiplier,
-				$2::timestamptz,
-				$2::timestamptz
-			FROM unnest($3::bigint[], $4::double precision[]) AS data(group_id, rate_multiplier)
+			SELECT $1, data.column1, data.column2, $2, $2
+			FROM (VALUES `)
+		args := []any{userID, now}
+		for i := range upsertGroupIDs {
+			if i > 0 {
+				_, _ = sb.WriteString(",")
+			}
+			_, _ = fmt.Fprintf(&sb, "($%d,$%d)", len(args)+1, len(args)+2)
+			args = append(args, upsertGroupIDs[i], upsertRates[i])
+		}
+		_, _ = sb.WriteString(`) AS data
+			WHERE true
 			ON CONFLICT (user_id, group_id)
 			DO UPDATE SET
 				rate_multiplier = EXCLUDED.rate_multiplier,
 				updated_at = EXCLUDED.updated_at
-		`, userID, now, pq.Array(upsertGroupIDs), pq.Array(upsertRates))
-		if err != nil {
+		`)
+		if _, err := r.sql.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err
 		}
 	}
@@ -253,17 +264,18 @@ func (r *userGroupRateRepository) SyncGroupRateMultipliers(ctx context.Context, 
 	if len(keepUserIDs) == 0 {
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rate_multiplier = NULL, updated_at = NOW()
+			SET rate_multiplier = NULL, updated_at = $2
 			WHERE group_id = $1
-		`, groupID); err != nil {
+		`, groupID, time.Now()); err != nil {
 			return err
 		}
 	} else {
+		notInCondition, notInArgs := int64InCondition("user_id", keepUserIDs, []any{groupID, time.Now()})
+		notInCondition = strings.Replace(notInCondition, " IN (", " NOT IN (", 1)
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rate_multiplier = NULL, updated_at = NOW()
-			WHERE group_id = $1 AND user_id <> ALL($2)
-		`, groupID, pq.Array(keepUserIDs)); err != nil {
+			SET rate_multiplier = NULL, updated_at = $2
+			WHERE group_id = $1 AND `+notInCondition, notInArgs...); err != nil {
 			return err
 		}
 	}
@@ -287,13 +299,25 @@ func (r *userGroupRateRepository) SyncGroupRateMultipliers(ctx context.Context, 
 		rates[i] = e.RateMultiplier
 	}
 	now := time.Now()
-	_, err := r.sql.ExecContext(ctx, `
+	var sb strings.Builder
+	_, _ = sb.WriteString(`
 		INSERT INTO user_group_rate_multipliers (user_id, group_id, rate_multiplier, created_at, updated_at)
-		SELECT data.user_id, $1::bigint, data.rate_multiplier, $2::timestamptz, $2::timestamptz
-		FROM unnest($3::bigint[], $4::double precision[]) AS data(user_id, rate_multiplier)
+		SELECT data.column1, $1, data.column2, $2, $2
+		FROM (VALUES `)
+	args := []any{groupID, now}
+	for i := range entries {
+		if i > 0 {
+			_, _ = sb.WriteString(",")
+		}
+		_, _ = fmt.Fprintf(&sb, "($%d,$%d)", len(args)+1, len(args)+2)
+		args = append(args, userIDs[i], rates[i])
+	}
+	_, _ = sb.WriteString(`) AS data
+		WHERE true
 		ON CONFLICT (user_id, group_id)
 		DO UPDATE SET rate_multiplier = EXCLUDED.rate_multiplier, updated_at = EXCLUDED.updated_at
-	`, groupID, now, pq.Array(userIDs), pq.Array(rates))
+	`)
+	_, err := r.sql.ExecContext(ctx, sb.String(), args...)
 	return err
 }
 
@@ -320,28 +344,29 @@ func (r *userGroupRateRepository) SyncGroupRPMOverrides(ctx context.Context, gro
 	if len(keepUserIDs) == 0 {
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rpm_override = NULL, updated_at = NOW()
+			SET rpm_override = NULL, updated_at = $2
 			WHERE group_id = $1
-		`, groupID); err != nil {
+		`, groupID, time.Now()); err != nil {
 			return err
 		}
 	} else {
+		notInCondition, notInArgs := int64InCondition("user_id", keepUserIDs, []any{groupID, time.Now()})
+		notInCondition = strings.Replace(notInCondition, " IN (", " NOT IN (", 1)
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rpm_override = NULL, updated_at = NOW()
-			WHERE group_id = $1 AND user_id <> ALL($2)
-		`, groupID, pq.Array(keepUserIDs)); err != nil {
+			SET rpm_override = NULL, updated_at = $2
+			WHERE group_id = $1 AND `+notInCondition, notInArgs...); err != nil {
 			return err
 		}
 	}
 
 	// 显式 clear 的行。
 	if len(clearUserIDs) > 0 {
+		clearCondition, clearArgs := int64InCondition("user_id", clearUserIDs, []any{groupID, time.Now()})
 		if _, err := r.sql.ExecContext(ctx, `
 			UPDATE user_group_rate_multipliers
-			SET rpm_override = NULL, updated_at = NOW()
-			WHERE group_id = $1 AND user_id = ANY($2)
-		`, groupID, pq.Array(clearUserIDs)); err != nil {
+			SET rpm_override = NULL, updated_at = $2
+			WHERE group_id = $1 AND `+clearCondition, clearArgs...); err != nil {
 			return err
 		}
 	}
@@ -356,14 +381,25 @@ func (r *userGroupRateRepository) SyncGroupRPMOverrides(ctx context.Context, gro
 
 	if len(upsertUserIDs) > 0 {
 		now := time.Now()
-		_, err := r.sql.ExecContext(ctx, `
+		var sb strings.Builder
+		_, _ = sb.WriteString(`
 			INSERT INTO user_group_rate_multipliers (user_id, group_id, rpm_override, created_at, updated_at)
-			SELECT data.user_id, $1::bigint, data.rpm_override, $2::timestamptz, $2::timestamptz
-			FROM unnest($3::bigint[], $4::integer[]) AS data(user_id, rpm_override)
+			SELECT data.column1, $1, data.column2, $2, $2
+			FROM (VALUES `)
+		args := []any{groupID, now}
+		for i := range upsertUserIDs {
+			if i > 0 {
+				_, _ = sb.WriteString(",")
+			}
+			_, _ = fmt.Fprintf(&sb, "($%d,$%d)", len(args)+1, len(args)+2)
+			args = append(args, upsertUserIDs[i], upsertValues[i])
+		}
+		_, _ = sb.WriteString(`) AS data
+			WHERE true
 			ON CONFLICT (user_id, group_id)
 			DO UPDATE SET rpm_override = EXCLUDED.rpm_override, updated_at = EXCLUDED.updated_at
-		`, groupID, now, pq.Array(upsertUserIDs), pq.Array(upsertValues))
-		if err != nil {
+		`)
+		if _, err := r.sql.ExecContext(ctx, sb.String(), args...); err != nil {
 			return err
 		}
 	}
@@ -375,9 +411,9 @@ func (r *userGroupRateRepository) SyncGroupRPMOverrides(ctx context.Context, gro
 func (r *userGroupRateRepository) ClearGroupRPMOverrides(ctx context.Context, groupID int64) error {
 	if _, err := r.sql.ExecContext(ctx, `
 		UPDATE user_group_rate_multipliers
-		SET rpm_override = NULL, updated_at = NOW()
+		SET rpm_override = NULL, updated_at = $2
 		WHERE group_id = $1
-	`, groupID); err != nil {
+	`, groupID, time.Now()); err != nil {
 		return err
 	}
 	_, err := r.sql.ExecContext(ctx, `

@@ -1,4 +1,7 @@
-// Package redissession provides a multi-instance OAuth session backend.
+// Package redissession provides an in-process OAuth session backend.
+//
+// 历史说明：包名保留 redissession 以兼容既有调用方；底层存储已从 Redis
+// 切换为进程内 go-cache（单进程本地部署无跨实例共享需求）。
 package redissession
 
 import (
@@ -8,19 +11,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	gocache "github.com/patrickmn/go-cache"
 )
 
-var ErrNotConfigured = errors.New("redis session store not configured")
+var ErrNotConfigured = errors.New("session store not configured")
 
 // Store persists JSON sessions and single-use markers under one namespace.
 type Store struct {
-	rdb    *redis.Client
+	c      *gocache.Cache
 	prefix string
 	ttl    time.Duration
 }
 
-func New(rdb *redis.Client, prefix string, ttl time.Duration) *Store {
+func New(c *gocache.Cache, prefix string, ttl time.Duration) *Store {
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
@@ -31,94 +34,84 @@ func New(rdb *redis.Client, prefix string, ttl time.Duration) *Store {
 	if !strings.HasSuffix(prefix, ":") {
 		prefix += ":"
 	}
-	return &Store{rdb: rdb, prefix: prefix, ttl: ttl}
+	return &Store{c: c, prefix: prefix, ttl: ttl}
 }
 
 func (s *Store) dataKey(id string) string { return s.prefix + strings.TrimSpace(id) }
 func (s *Store) usedKey(id string) string { return s.prefix + "used:" + strings.TrimSpace(id) }
 
-func (s *Store) Set(ctx context.Context, id string, value any) error {
-	if s == nil || s.rdb == nil {
+func (s *Store) Set(_ context.Context, id string, value any) error {
+	if s == nil || s.c == nil {
 		return ErrNotConfigured
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return errors.New("session id is required")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return s.rdb.Set(ctx, s.dataKey(id), raw, s.ttl).Err()
+	s.c.Set(s.dataKey(id), string(raw), s.ttl)
+	return nil
 }
 
-func (s *Store) Get(ctx context.Context, id string, dest any) (bool, error) {
-	if s == nil || s.rdb == nil {
+func (s *Store) Get(_ context.Context, id string, dest any) (bool, error) {
+	if s == nil || s.c == nil {
 		return false, ErrNotConfigured
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	raw, err := s.rdb.Get(ctx, s.dataKey(id)).Bytes()
-	if errors.Is(err, redis.Nil) {
+	v, ok := s.c.Get(s.dataKey(id))
+	if !ok {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
+	raw, ok := v.(string)
+	if !ok {
+		return false, nil
 	}
-	if err := json.Unmarshal(raw, dest); err != nil {
+	if err := json.Unmarshal([]byte(raw), dest); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (s *Store) Delete(ctx context.Context, id string) error {
-	if s == nil || s.rdb == nil {
+func (s *Store) Delete(_ context.Context, id string) error {
+	if s == nil || s.c == nil {
 		return ErrNotConfigured
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return s.rdb.Del(ctx, s.dataKey(id), s.usedKey(id)).Err()
+	s.c.Delete(s.dataKey(id))
+	s.c.Delete(s.usedKey(id))
+	return nil
 }
 
 // TryConsume returns true only for the first claim while the session exists.
-func (s *Store) TryConsume(ctx context.Context, id string) (bool, error) {
-	if s == nil || s.rdb == nil {
+func (s *Store) TryConsume(_ context.Context, id string) (bool, error) {
+	if s == nil || s.c == nil {
 		return false, ErrNotConfigured
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	ttl := s.ttl
-	if remaining, err := s.rdb.TTL(ctx, s.dataKey(id)).Result(); err == nil && remaining > 0 {
-		ttl = remaining
+	if _, exp, found := s.c.GetWithExpiration(s.dataKey(id)); found && !exp.IsZero() {
+		if remaining := time.Until(exp); remaining > 0 {
+			ttl = remaining
+		}
 	}
-	ok, err := s.rdb.SetNX(ctx, s.usedKey(id), "1", ttl).Result()
-	if err != nil || !ok {
-		return ok, err
+	// go-cache Add 即原子 SETNX：key 已存在（未过期）时返回错误。
+	if err := s.c.Add(s.usedKey(id), "1", ttl); err != nil {
+		return false, nil
 	}
-	exists, err := s.rdb.Exists(ctx, s.dataKey(id)).Result()
-	if err != nil {
-		return false, err
-	}
-	if exists == 0 {
-		_ = s.rdb.Del(ctx, s.usedKey(id)).Err()
+	if _, exists := s.c.Get(s.dataKey(id)); !exists {
+		s.c.Delete(s.usedKey(id))
 		return false, nil
 	}
 	return true, nil

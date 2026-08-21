@@ -4,14 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 type dashboardAggregationRepository struct {
@@ -25,10 +21,6 @@ const usageBillingDedupCleanupBatchSize = 10000
 // NewDashboardAggregationRepository 创建仪表盘预聚合仓储。
 func NewDashboardAggregationRepository(sqlDB *sql.DB) service.DashboardAggregationRepository {
 	if sqlDB == nil {
-		return nil
-	}
-	if !isPostgresDriver(sqlDB) {
-		log.Printf("[DashboardAggregation] 检测到非 PostgreSQL 驱动，已自动禁用预聚合")
 		return nil
 	}
 	return newDashboardAggregationRepositoryWithSQL(sqlDB)
@@ -45,12 +37,25 @@ func (r *dashboardAggregationRepository) now() time.Time {
 	return time.Now()
 }
 
-func isPostgresDriver(db *sql.DB) bool {
-	if db == nil {
-		return false
+// sqliteLocalOffsetModifier 返回当前时区相对 UTC 的偏移修饰符（如 '+08:00'），
+// 供 SQLite date()/strftime 做本地时区换算（替代 PG 的 AT TIME ZONE）。
+// 注意：偏移取 at 时刻的值；对存在 DST 的时区，跨切换点的行会有最多 1 小时的分桶偏差
+//（默认 Asia/Shanghai 固定 +08:00，无此问题）。
+func sqliteLocalOffsetModifier(loc *time.Location, at time.Time) string {
+	_, offset := at.In(loc).Zone()
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
 	}
-	_, ok := db.Driver().(*pq.Driver)
-	return ok
+	return fmt.Sprintf("%s%02d:%02d", sign, offset/3600, (offset%3600)/60)
+}
+
+// sqliteLocalOffsetSeconds 与 sqliteLocalOffsetModifier 同源，返回秒数偏移，
+// 供 unixepoch 整数运算使用（本地小时桶对齐）。
+func sqliteLocalOffsetSeconds(loc *time.Location, at time.Time) int64 {
+	_, offset := at.In(loc).Zone()
+	return int64(offset)
 }
 
 func (r *dashboardAggregationRepository) AggregateRange(ctx context.Context, start, end time.Time) error {
@@ -160,17 +165,23 @@ func (r *dashboardAggregationRepository) RecomputeRange(ctx context.Context, sta
 }
 
 func (r *dashboardAggregationRepository) recomputeRangeInTx(ctx context.Context, hourStart, hourEnd, dayStart, dayEnd time.Time) error {
+	// bucket_start 存 UTC 规范文本（'YYYY-MM-DD HH:MM:SS'，本地桶边界的 UTC 时刻），
+	// bucket_date 存本地日期文本（'YYYY-MM-DD'），删除边界用同格式参数。
+	hourStartText := sqliteUTCTimeText(hourStart)
+	hourEndText := sqliteUTCTimeText(hourEnd)
+	dayStartText := dayStart.Format("2006-01-02")
+	dayEndText := dayEnd.Format("2006-01-02")
 	// 先清空范围内桶，再重建（避免仅增量插入导致活跃用户等指标无法回退）。
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly WHERE bucket_start >= $1 AND bucket_start < $2", hourStart, hourEnd); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly WHERE bucket_start >= $1 AND bucket_start < $2", hourStartText, hourEndText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly_users WHERE bucket_start >= $1 AND bucket_start < $2", hourStart, hourEnd); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly_users WHERE bucket_start >= $1 AND bucket_start < $2", hourStartText, hourEndText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily WHERE bucket_date >= $1::date AND bucket_date < $2::date", dayStart, dayEnd); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily WHERE bucket_date >= $1 AND bucket_date < $2", dayStartText, dayEndText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily_users WHERE bucket_date >= $1::date AND bucket_date < $2::date", dayStart, dayEnd); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily_users WHERE bucket_date >= $1 AND bucket_date < $2", dayStartText, dayEndText); err != nil {
 		return err
 	}
 
@@ -204,7 +215,7 @@ func (r *dashboardAggregationRepository) GetAggregationWatermark(ctx context.Con
 func (r *dashboardAggregationRepository) UpdateAggregationWatermark(ctx context.Context, aggregatedAt time.Time) error {
 	query := `
 		INSERT INTO usage_dashboard_aggregation_watermark (id, last_aggregated_at, updated_at)
-		VALUES (1, $1, NOW())
+		VALUES (1, $1, CURRENT_TIMESTAMP)
 		ON CONFLICT (id)
 		DO UPDATE SET last_aggregated_at = EXCLUDED.last_aggregated_at, updated_at = EXCLUDED.updated_at
 	`
@@ -213,33 +224,27 @@ func (r *dashboardAggregationRepository) UpdateAggregationWatermark(ctx context.
 }
 
 func (r *dashboardAggregationRepository) CleanupAggregates(ctx context.Context, hourlyCutoff, dailyCutoff time.Time) error {
-	hourlyCutoffUTC := hourlyCutoff.UTC()
-	dailyCutoffUTC := dailyCutoff.UTC()
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly WHERE bucket_start < $1", hourlyCutoffUTC); err != nil {
+	// bucket_start：UTC 规范文本；bucket_date：本地日期文本（原 $1::date 按会话时区截断）。
+	hourlyCutoffText := sqliteUTCTimeText(hourlyCutoff)
+	dailyCutoffText := dailyCutoff.In(timezone.Location()).Format("2006-01-02")
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly WHERE bucket_start < $1", hourlyCutoffText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly_users WHERE bucket_start < $1", hourlyCutoffUTC); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly_users WHERE bucket_start < $1", hourlyCutoffText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily WHERE bucket_date < $1::date", dailyCutoffUTC); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily WHERE bucket_date < $1", dailyCutoffText); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily_users WHERE bucket_date < $1::date", dailyCutoffUTC); err != nil {
+	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily_users WHERE bucket_date < $1", dailyCutoffText); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (r *dashboardAggregationRepository) CleanupUsageLogs(ctx context.Context, cutoff time.Time) error {
-	isPartitioned, err := r.isUsageLogsPartitioned(ctx)
-	if err != nil {
-		return err
-	}
-	if isPartitioned {
-		if err := r.dropUsageLogsPartitions(ctx, cutoff); err != nil {
-			return err
-		}
-	} else if err := r.cleanupUsageLogsBatches(ctx, cutoff); err != nil {
+	// SQLite 无 PG 分区表，一律走分批删除。
+	if err := r.cleanupUsageLogsBatches(ctx, cutoff); err != nil {
 		return err
 	}
 	return r.SyncGroupUsageRollups(ctx, service.GroupUsageTodayStart(r.now()))
@@ -259,16 +264,16 @@ func (r *dashboardAggregationRepository) cleanupUsageLogsBatches(ctx context.Con
 			continue
 		}
 
+		// ctid 是 PG 物理行号，SQLite 改用自增主键 id。
 		res, err := r.sql.ExecContext(ctx, `
-			WITH victims AS (
-				SELECT ctid
+			DELETE FROM usage_logs
+			WHERE id IN (
+				SELECT id
 				FROM usage_logs
 				WHERE created_at < $1
 				ORDER BY created_at ASC, id ASC
 				LIMIT $2
 			)
-			DELETE FROM usage_logs
-			WHERE ctid IN (SELECT ctid FROM victims)
 		`, cutoff.UTC(), usageLogsCleanupBatchSize)
 		if err != nil {
 			return err
@@ -297,15 +302,14 @@ func cleanupUsageLogsBatchWithRollupInvalidation(ctx context.Context, db *sql.DB
 		return rollback(err)
 	}
 	rows, err := tx.QueryContext(ctx, `
-		WITH victims AS (
-			SELECT ctid
+		DELETE FROM usage_logs
+		WHERE id IN (
+			SELECT id
 			FROM usage_logs
 			WHERE created_at < $1
 			ORDER BY created_at ASC, id ASC
 			LIMIT $2
 		)
-		DELETE FROM usage_logs
-		WHERE ctid IN (SELECT ctid FROM victims)
 		RETURNING created_at
 	`, cutoff.UTC(), usageLogsCleanupBatchSize)
 	if err != nil {
@@ -344,26 +348,52 @@ func cleanupUsageLogsBatchWithRollupInvalidation(ctx context.Context, db *sql.DB
 }
 
 func (r *dashboardAggregationRepository) CleanupUsageBillingDedup(ctx context.Context, cutoff time.Time) error {
+	// 原 PG 实现用含数据修改 CTE 的单语句（archived AS (INSERT ...)）；
+	// SQLite 不支持，改为每批一个事务内「归档 → 删除」两步。
+	db, ok := r.sql.(*sql.DB)
+	if !ok {
+		return fmt.Errorf("cleanup usage billing dedup requires *sql.DB")
+	}
 	for {
-		res, err := r.sql.ExecContext(ctx, `
-			WITH victims AS (
-				SELECT ctid, request_id, api_key_id, request_fingerprint, created_at
-				FROM usage_billing_dedup
-				WHERE created_at < $1
-				LIMIT $2
-			), archived AS (
+		affected, err := func() (int64, error) {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				return 0, err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO usage_billing_dedup_archive (request_id, api_key_id, request_fingerprint, created_at)
 				SELECT request_id, api_key_id, request_fingerprint, created_at
-				FROM victims
+				FROM usage_billing_dedup
+				WHERE created_at < $1
+				ORDER BY id ASC
+				LIMIT $2
 				ON CONFLICT (request_id, api_key_id) DO NOTHING
-			)
-			DELETE FROM usage_billing_dedup
-			WHERE ctid IN (SELECT ctid FROM victims)
-		`, cutoff.UTC(), usageBillingDedupCleanupBatchSize)
-		if err != nil {
-			return err
-		}
-		affected, err := res.RowsAffected()
+			`, cutoff.UTC(), usageBillingDedupCleanupBatchSize); err != nil {
+				return 0, err
+			}
+			res, err := tx.ExecContext(ctx, `
+				DELETE FROM usage_billing_dedup
+				WHERE id IN (
+					SELECT id
+					FROM usage_billing_dedup
+					WHERE created_at < $1
+					ORDER BY id ASC
+					LIMIT $2
+				)
+			`, cutoff.UTC(), usageBillingDedupCleanupBatchSize)
+			if err != nil {
+				return 0, err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return 0, err
+			}
+			if err := tx.Commit(); err != nil {
+				return 0, err
+			}
+			return affected, nil
+		}()
 		if err != nil {
 			return err
 		}
@@ -373,59 +403,51 @@ func (r *dashboardAggregationRepository) CleanupUsageBillingDedup(ctx context.Co
 	}
 }
 
+// EnsureUsageLogsPartitions 在 SQLite 下是无操作：usage_logs 为普通单表，无分区维护需求。
 func (r *dashboardAggregationRepository) EnsureUsageLogsPartitions(ctx context.Context, now time.Time) error {
-	isPartitioned, err := r.isUsageLogsPartitioned(ctx)
-	if err != nil || !isPartitioned {
-		return err
-	}
-	monthStart := truncateToMonthUTC(now)
-	prevMonth := monthStart.AddDate(0, -1, 0)
-	nextMonth := monthStart.AddDate(0, 1, 0)
-
-	for _, m := range []time.Time{prevMonth, monthStart, nextMonth} {
-		if err := r.createUsageLogsPartition(ctx, m); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
 func (r *dashboardAggregationRepository) insertHourlyActiveUsers(ctx context.Context, start, end time.Time) error {
-	tzName := timezone.Name()
+	// 本地时区小时桶：unixepoch + 偏移下取整（替代 date_trunc('hour', ts AT TIME ZONE tz)）。
+	// bucket_start 存本地桶边界的 UTC 时刻（规范 'YYYY-MM-DD HH:MM:SS' 文本）。
+	// $3 为当前时区偏移秒数；usage_logs.created_at 为驱动 time.Time 文本，用 UTC time.Time 比较。
+	offsetSeconds := sqliteLocalOffsetSeconds(timezone.Location(), r.now())
 	query := `
 		INSERT INTO usage_dashboard_hourly_users (bucket_start, user_id)
 		SELECT DISTINCT
-			date_trunc('hour', created_at AT TIME ZONE $3) AT TIME ZONE $3 AS bucket_start,
+			datetime((unixepoch(substr(created_at, 1, 19)) + $3) / 3600 * 3600 - $3, 'unixepoch') AS bucket_start,
 			user_id
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
 		ON CONFLICT DO NOTHING
 	`
-	_, err := r.sql.ExecContext(ctx, query, start, end, tzName)
+	_, err := r.sql.ExecContext(ctx, query, start.UTC(), end.UTC(), offsetSeconds)
 	return err
 }
 
 func (r *dashboardAggregationRepository) insertDailyActiveUsers(ctx context.Context, start, end time.Time) error {
-	tzName := timezone.Name()
+	// bucket_date = bucket_start 换算到本地时区后的日期（替代 (bucket_start AT TIME ZONE tz)::date）。
+	offsetModifier := sqliteLocalOffsetModifier(timezone.Location(), r.now())
 	query := `
 		INSERT INTO usage_dashboard_daily_users (bucket_date, user_id)
 		SELECT DISTINCT
-			(bucket_start AT TIME ZONE $3)::date AS bucket_date,
+			date(bucket_start, $3) AS bucket_date,
 			user_id
 		FROM usage_dashboard_hourly_users
 		WHERE bucket_start >= $1 AND bucket_start < $2
 		ON CONFLICT DO NOTHING
 	`
-	_, err := r.sql.ExecContext(ctx, query, start, end, tzName)
+	_, err := r.sql.ExecContext(ctx, query, sqliteUTCTimeText(start), sqliteUTCTimeText(end), offsetModifier)
 	return err
 }
 
 func (r *dashboardAggregationRepository) upsertHourlyAggregates(ctx context.Context, start, end time.Time) error {
-	tzName := timezone.Name()
+	offsetSeconds := sqliteLocalOffsetSeconds(timezone.Location(), r.now())
 	query := `
 		WITH hourly AS (
 			SELECT
-				date_trunc('hour', created_at AT TIME ZONE $3) AT TIME ZONE $3 AS bucket_start,
+				datetime((unixepoch(substr(created_at, 1, 19)) + $3) / 3600 * 3600 - $3, 'unixepoch') AS bucket_start,
 				COUNT(*) AS total_requests,
 				COALESCE(SUM(input_tokens), 0) AS input_tokens,
 				COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -442,7 +464,7 @@ func (r *dashboardAggregationRepository) upsertHourlyAggregates(ctx context.Cont
 		user_counts AS (
 			SELECT bucket_start, COUNT(*) AS active_users
 			FROM usage_dashboard_hourly_users
-			WHERE bucket_start >= $1 AND bucket_start < $2
+			WHERE bucket_start >= $4 AND bucket_start < $5
 			GROUP BY bucket_start
 		)
 		INSERT INTO usage_dashboard_hourly (
@@ -471,7 +493,7 @@ func (r *dashboardAggregationRepository) upsertHourlyAggregates(ctx context.Cont
 			hourly.account_cost,
 			hourly.total_duration_ms,
 			COALESCE(user_counts.active_users, 0) AS active_users,
-			NOW()
+			CURRENT_TIMESTAMP
 		FROM hourly
 		LEFT JOIN user_counts ON user_counts.bucket_start = hourly.bucket_start
 		ON CONFLICT (bucket_start)
@@ -488,16 +510,21 @@ func (r *dashboardAggregationRepository) upsertHourlyAggregates(ctx context.Cont
 			active_users = EXCLUDED.active_users,
 			computed_at = EXCLUDED.computed_at
 	`
-	_, err := r.sql.ExecContext(ctx, query, start, end, tzName)
+	_, err := r.sql.ExecContext(ctx, query,
+		start.UTC(), end.UTC(), offsetSeconds,
+		sqliteUTCTimeText(start), sqliteUTCTimeText(end),
+	)
 	return err
 }
 
 func (r *dashboardAggregationRepository) upsertDailyAggregates(ctx context.Context, start, end time.Time) error {
-	tzName := timezone.Name()
+	// $1/$2：hourly 表范围（UTC 规范文本）；$3/$4：daily_users 表范围（本地日期文本）；
+	// $5：时区偏移修饰符。
+	offsetModifier := sqliteLocalOffsetModifier(timezone.Location(), r.now())
 	query := `
 		WITH daily AS (
 			SELECT
-				(bucket_start AT TIME ZONE $5)::date AS bucket_date,
+				date(bucket_start, $5) AS bucket_date,
 				COALESCE(SUM(total_requests), 0) AS total_requests,
 				COALESCE(SUM(input_tokens), 0) AS input_tokens,
 				COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -509,12 +536,12 @@ func (r *dashboardAggregationRepository) upsertDailyAggregates(ctx context.Conte
 				COALESCE(SUM(total_duration_ms), 0) AS total_duration_ms
 			FROM usage_dashboard_hourly
 			WHERE bucket_start >= $1 AND bucket_start < $2
-			GROUP BY (bucket_start AT TIME ZONE $5)::date
+			GROUP BY date(bucket_start, $5)
 		),
 		user_counts AS (
 			SELECT bucket_date, COUNT(*) AS active_users
 			FROM usage_dashboard_daily_users
-			WHERE bucket_date >= $3::date AND bucket_date < $4::date
+			WHERE bucket_date >= $3 AND bucket_date < $4
 			GROUP BY bucket_date
 		)
 		INSERT INTO usage_dashboard_daily (
@@ -543,7 +570,7 @@ func (r *dashboardAggregationRepository) upsertDailyAggregates(ctx context.Conte
 			daily.account_cost,
 			daily.total_duration_ms,
 			COALESCE(user_counts.active_users, 0) AS active_users,
-			NOW()
+			CURRENT_TIMESTAMP
 		FROM daily
 		LEFT JOIN user_counts ON user_counts.bucket_date = daily.bucket_date
 		ON CONFLICT (bucket_date)
@@ -560,122 +587,12 @@ func (r *dashboardAggregationRepository) upsertDailyAggregates(ctx context.Conte
 			active_users = EXCLUDED.active_users,
 			computed_at = EXCLUDED.computed_at
 	`
-	_, err := r.sql.ExecContext(ctx, query, start, end, start, end, tzName)
-	return err
-}
-
-func (r *dashboardAggregationRepository) isUsageLogsPartitioned(ctx context.Context) (bool, error) {
-	query := `
-		SELECT EXISTS(
-			SELECT 1
-			FROM pg_partitioned_table pt
-			JOIN pg_class c ON c.oid = pt.partrelid
-			WHERE c.relname = 'usage_logs'
-		)
-	`
-	var partitioned bool
-	if err := scanSingleRow(ctx, r.sql, query, nil, &partitioned); err != nil {
-		return false, err
-	}
-	return partitioned, nil
-}
-
-func (r *dashboardAggregationRepository) dropUsageLogsPartitions(ctx context.Context, cutoff time.Time) error {
-	rows, err := r.sql.QueryContext(ctx, `
-		SELECT c.relname
-		FROM pg_inherits
-		JOIN pg_class c ON c.oid = pg_inherits.inhrelid
-		JOIN pg_class p ON p.oid = pg_inherits.inhparent
-		WHERE p.relname = 'usage_logs'
-	`)
-	if err != nil {
-		return err
-	}
-	cutoffMonth := truncateToMonthUTC(cutoff)
-	type usageLogsPartition struct {
-		name  string
-		month time.Time
-	}
-	partitions := make([]usageLogsPartition, 0)
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if !strings.HasPrefix(name, "usage_logs_") {
-			continue
-		}
-		suffix := strings.TrimPrefix(name, "usage_logs_")
-		month, err := time.Parse("200601", suffix)
-		if err != nil {
-			continue
-		}
-		month = month.UTC()
-		if month.Before(cutoffMonth) {
-			partitions = append(partitions, usageLogsPartition{name: name, month: month})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-
-	sort.Slice(partitions, func(i, j int) bool {
-		return partitions[i].month.Before(partitions[j].month)
-	})
-	if db, ok := r.sql.(*sql.DB); ok {
-		for _, partition := range partitions {
-			if err := dropUsageLogsPartitionWithRollupInvalidation(ctx, db, partition.name, partition.month); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, partition := range partitions {
-		if _, err := r.sql.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(partition.name))); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func dropUsageLogsPartitionWithRollupInvalidation(ctx context.Context, db *sql.DB, name string, monthStart time.Time) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	rollback := func(err error) error {
-		_ = tx.Rollback()
-		return err
-	}
-
-	if err := lockGroupUsageRollupState(ctx, tx); err != nil {
-		return rollback(err)
-	}
-	if err := invalidateGroupUsageRollupsAt(ctx, tx, monthStart); err != nil {
-		return rollback(err)
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %s", pq.QuoteIdentifier(name))); err != nil {
-		return rollback(err)
-	}
-	return tx.Commit()
-}
-
-func (r *dashboardAggregationRepository) createUsageLogsPartition(ctx context.Context, month time.Time) error {
-	monthStart := truncateToMonthUTC(month)
-	nextMonth := monthStart.AddDate(0, 1, 0)
-	name := fmt.Sprintf("usage_logs_%s", monthStart.Format("200601"))
-	query := fmt.Sprintf(
-		"CREATE TABLE IF NOT EXISTS %s PARTITION OF usage_logs FOR VALUES FROM (%s) TO (%s)",
-		pq.QuoteIdentifier(name),
-		pq.QuoteLiteral(monthStart.Format("2006-01-02")),
-		pq.QuoteLiteral(nextMonth.Format("2006-01-02")),
+	_, err := r.sql.ExecContext(ctx, query,
+		sqliteUTCTimeText(start), sqliteUTCTimeText(end),
+		start.In(timezone.Location()).Format("2006-01-02"),
+		end.In(timezone.Location()).Format("2006-01-02"),
+		offsetModifier,
 	)
-	_, err := r.sql.ExecContext(ctx, query)
 	return err
 }
 
@@ -683,7 +600,33 @@ func truncateToDay(t time.Time) time.Time {
 	return timezone.StartOfDay(t)
 }
 
-func truncateToMonthUTC(t time.Time) time.Time {
-	t = t.UTC()
-	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+// invalidateGroupUsageRollupsForInsertedLog 等价于原 PG 迁移 222 的
+// usage_logs_group_rollup_invalidate_insert 触发器（Go 层移植，幂等）：
+// 当新插入的 usage_logs 行（groupID 非空）的本地归属日落在已发布水位内时，
+// 把 closed_before 回退到该日期，强制聚合作业重算。
+//
+// 仅当 createdAt 早于本地今日起点时才可能命中已发布区间（关闭作业只关闭完整日），
+// 否则跳过——与触发器中 published_before > affected_date 的 no-op 分支等价，
+// 同时避免在网关高频写入路径上增加额外 DB 往返。
+func invalidateGroupUsageRollupsForInsertedLog(ctx context.Context, exec sqlExecutor, groupID *int64, createdAt time.Time) error {
+	return invalidateGroupUsageRollupsForInsertedAt(ctx, exec, groupID != nil, createdAt)
+}
+
+// invalidateGroupUsageRollupsForInsertedAt 是上一函数的批量版本：
+// 取所有"带分组且已插入"行的最早 created_at 做一次条件回退（MIN 语义与逐行触发等价）。
+func invalidateGroupUsageRollupsForInsertedAt(ctx context.Context, exec sqlExecutor, hasGroupRows bool, earliestCreatedAt time.Time) error {
+	if exec == nil || !hasGroupRows || earliestCreatedAt.IsZero() {
+		return nil
+	}
+	if !earliestCreatedAt.Before(service.GroupUsageTodayStart(time.Now())) {
+		return nil
+	}
+	affectedDate := service.GroupUsageDate(earliestCreatedAt)
+	_, err := exec.ExecContext(ctx, `
+		UPDATE usage_group_rollup_state
+		SET closed_before = MIN(closed_before, $1),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = 1 AND closed_before > $1
+	`, affectedDate)
+	return err
 }

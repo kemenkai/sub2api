@@ -17,22 +17,22 @@ func TestSafeDateFormat(t *testing.T) {
 		granularity string
 		expected    string
 	}{
-		// 合法值
-		{"hour", "hour", "YYYY-MM-DD HH24:00"},
-		{"day", "day", "YYYY-MM-DD"},
-		{"week", "week", "IYYY-IW"},
-		{"month", "month", "YYYY-MM"},
+		// 合法值（SQLite 分组表达式模板，{col} 为列占位符）
+		{"hour", "hour", `substr({col}, 1, 13) || ':00'`},
+		{"day", "day", `substr({col}, 1, 10)`},
+		{"week", "week", `strftime('%G', substr({col}, 1, 19)) || '-' || strftime('%V', substr({col}, 1, 19))`},
+		{"month", "month", `substr({col}, 1, 7)`},
 
 		// 非法值回退到默认
-		{"空字符串", "", "YYYY-MM-DD"},
-		{"未知粒度 year", "year", "YYYY-MM-DD"},
-		{"未知粒度 minute", "minute", "YYYY-MM-DD"},
+		{"空字符串", "", `substr({col}, 1, 10)`},
+		{"未知粒度 year", "year", `substr({col}, 1, 10)`},
+		{"未知粒度 minute", "minute", `substr({col}, 1, 10)`},
 
 		// 恶意字符串
-		{"SQL 注入尝试", "'; DROP TABLE users; --", "YYYY-MM-DD"},
-		{"带引号", "day'", "YYYY-MM-DD"},
-		{"带括号", "day)", "YYYY-MM-DD"},
-		{"Unicode", "日", "YYYY-MM-DD"},
+		{"SQL 注入尝试", "'; DROP TABLE users; --", `substr({col}, 1, 10)`},
+		{"带引号", "day'", `substr({col}, 1, 10)`},
+		{"带括号", "day)", `substr({col}, 1, 10)`},
+		{"Unicode", "日", `substr({col}, 1, 10)`},
 	}
 
 	for _, tc := range tests {

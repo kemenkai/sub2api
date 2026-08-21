@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
-const (
-	promptAuditAdmissionLockKey int64 = 579147893221901921
-	promptAuditConfigLockKey    int64 = 579147893221901922
+// 原 PG advisory lock（pg_advisory_xact_lock / pg_try_advisory_xact_lock）在
+// SQLite-only 单进程部署下改为进程内互斥锁，语义等价（单写者串行化）。
+var (
+	promptAuditAdmissionMu sync.Mutex
+	promptAuditConfigMu    sync.Mutex
 )
 
 var (
@@ -90,18 +93,15 @@ func (r *PostgreSQLRepository) CreateStagingWithCapacity(ctx context.Context, sn
 	if r == nil || r.db == nil {
 		return nil, errors.New("prompt audit database unavailable")
 	}
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var locked bool
-	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, promptAuditAdmissionLockKey).Scan(&locked); err != nil {
-		return nil, err
-	}
-	if !locked {
+	if !promptAuditAdmissionMu.TryLock() {
 		return nil, ErrQueueAdmissionBusy
 	}
+	defer promptAuditAdmissionMu.Unlock()
 	var active int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM prompt_audit_jobs
@@ -126,7 +126,7 @@ func (r *PostgreSQLRepository) CreateStagingWithCapacity(ctx context.Context, sn
 
 func (r *PostgreSQLRepository) PublishQueued(ctx context.Context, jobID int64) error {
 	result, err := r.db.ExecContext(ctx, `
-		UPDATE prompt_audit_jobs SET status='queued', next_attempt_at=NOW(), updated_at=NOW()
+		UPDATE prompt_audit_jobs SET status='queued', next_attempt_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
 		WHERE id=$1 AND status='staging'`, jobID)
 	return requireOneRow(result, err, ErrLeaseLost)
 }
@@ -135,26 +135,24 @@ func (r *PostgreSQLRepository) MarkStagingFailed(ctx context.Context, jobID int6
 	code, message := sanitizeStoredError(code)
 	result, err := r.db.ExecContext(ctx, `
 		UPDATE prompt_audit_jobs
-		SET status='failed', processed_at=NOW(), updated_at=NOW(), last_error_code=$2, last_error_message=$3
+		SET status='failed', processed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP, last_error_code=$2, last_error_message=$3
 		WHERE id=$1 AND status='staging'`, jobID, code, message)
 	return requireOneRow(result, err, ErrLeaseLost)
 }
 
 func (r *PostgreSQLRepository) ClaimNextJob(ctx context.Context, now time.Time) (*Job, bool, error) {
+	// FOR UPDATE SKIP LOCKED 改写：SQLite 单写者串行化，原子 UPDATE + 子查询选行即可。
 	row := r.db.QueryRowContext(ctx, `
-		WITH candidate AS (
+		UPDATE prompt_audit_jobs
+		SET status='processing', attempts=attempts+1, claim_version=claim_version+1,
+			processing_started_at=$1, updated_at=$1
+		WHERE id = (
 			SELECT id FROM prompt_audit_jobs
 			WHERE status IN ('queued','retry') AND next_attempt_at <= $1
 			ORDER BY next_attempt_at, id
-			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
-		UPDATE prompt_audit_jobs AS j
-		SET status='processing', attempts=j.attempts+1, claim_version=j.claim_version+1,
-			processing_started_at=$1, updated_at=$1
-		FROM candidate
-		WHERE j.id=candidate.id
-		RETURNING `+jobColumns("j"), now.UTC())
+		RETURNING `+jobColumns("prompt_audit_jobs"), now.UTC())
 	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
@@ -179,7 +177,7 @@ func (r *PostgreSQLRepository) Complete(ctx context.Context, job *Job, result *N
 	}
 	defer func() { _ = tx.Rollback() }()
 	updateResult, err := tx.ExecContext(ctx, `
-		UPDATE prompt_audit_jobs SET status='done', processed_at=NOW(), updated_at=NOW(),
+		UPDATE prompt_audit_jobs SET status='done', processed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP,
 			last_error_code='', last_error_message=''
 		WHERE id=$1 AND status='processing' AND claim_version=$2`, job.ID, job.ClaimVersion)
 	if err := requireOneRow(updateResult, err, ErrLeaseLost); err != nil {
@@ -202,7 +200,7 @@ func (r *PostgreSQLRepository) Retry(ctx context.Context, jobID, claimVersion in
 	code, message := sanitizeStoredError(code)
 	result, err := r.db.ExecContext(ctx, `
 		UPDATE prompt_audit_jobs SET status='retry', next_attempt_at=$3, processing_started_at=NULL,
-			updated_at=NOW(), last_error_code=$4, last_error_message=$5
+			updated_at=CURRENT_TIMESTAMP, last_error_code=$4, last_error_message=$5
 		WHERE id=$1 AND status='processing' AND claim_version=$2`,
 		jobID, claimVersion, next.UTC(), code, message)
 	return requireOneRow(result, err, ErrLeaseLost)
@@ -211,8 +209,8 @@ func (r *PostgreSQLRepository) Retry(ctx context.Context, jobID, claimVersion in
 func (r *PostgreSQLRepository) Fail(ctx context.Context, jobID, claimVersion int64, code, _ string) error {
 	code, message := sanitizeStoredError(code)
 	result, err := r.db.ExecContext(ctx, `
-		UPDATE prompt_audit_jobs SET status='failed', processed_at=NOW(), processing_started_at=NULL,
-			updated_at=NOW(), last_error_code=$3, last_error_message=$4
+		UPDATE prompt_audit_jobs SET status='failed', processed_at=CURRENT_TIMESTAMP, processing_started_at=NULL,
+			updated_at=CURRENT_TIMESTAMP, last_error_code=$3, last_error_message=$4
 		WHERE id=$1 AND status='processing' AND claim_version=$2`,
 		jobID, claimVersion, code, message)
 	return requireOneRow(result, err, ErrLeaseLost)
@@ -222,24 +220,25 @@ func (r *PostgreSQLRepository) ReclaimStale(ctx context.Context, stagingBefore, 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	// FOR UPDATE SKIP LOCKED 改写：SQLite 单写者串行化，原子 UPDATE + IN 子查询即可。
+	// SET 表达式按更新前行值求值（与 PG 一致），CASE 引用的 status/attempts 均为旧值。
 	result, err := r.db.ExecContext(ctx, `
-		WITH stale AS (
+		UPDATE prompt_audit_jobs
+		SET status=CASE
+			WHEN status='staging' THEN 'failed'
+			WHEN attempts < max_attempts THEN 'retry'
+			ELSE 'failed' END,
+			next_attempt_at=CASE WHEN status='processing' AND attempts < max_attempts THEN CURRENT_TIMESTAMP ELSE next_attempt_at END,
+			processing_started_at=NULL,
+			processed_at=CASE WHEN status='staging' OR attempts >= max_attempts THEN CURRENT_TIMESTAMP ELSE NULL END,
+			last_error_code=CASE WHEN status='staging' THEN 'staging_timeout' ELSE 'processing_lease_expired' END,
+			last_error_message='', updated_at=CURRENT_TIMESTAMP
+		WHERE id IN (
 			SELECT id FROM prompt_audit_jobs
 			WHERE (status='staging' AND updated_at < $1)
 			   OR (status='processing' AND processing_started_at < $2)
-			ORDER BY updated_at, id FOR UPDATE SKIP LOCKED LIMIT $3
-		)
-		UPDATE prompt_audit_jobs AS j
-		SET status=CASE
-			WHEN j.status='staging' THEN 'failed'
-			WHEN j.attempts < j.max_attempts THEN 'retry'
-			ELSE 'failed' END,
-			next_attempt_at=CASE WHEN j.status='processing' AND j.attempts < j.max_attempts THEN NOW() ELSE j.next_attempt_at END,
-			processing_started_at=NULL,
-			processed_at=CASE WHEN j.status='staging' OR j.attempts >= j.max_attempts THEN NOW() ELSE NULL END,
-			last_error_code=CASE WHEN j.status='staging' THEN 'staging_timeout' ELSE 'processing_lease_expired' END,
-			last_error_message='', updated_at=NOW()
-		FROM stale WHERE j.id=stale.id`, stagingBefore.UTC(), processingBefore.UTC(), limit)
+			ORDER BY updated_at, id LIMIT $3
+		)`, stagingBefore.UTC(), processingBefore.UTC(), limit)
 	if err != nil {
 		return 0, err
 	}
@@ -317,7 +316,7 @@ type sqlQueryer interface {
 func insertJob(ctx context.Context, queryer sqlQueryer, snapshot PromptSnapshot, mode Mode, configVersion int64, status string, maxAttempts int) (*Job, error) {
 	processedExpr := "NULL"
 	if status == "done" || status == "failed" {
-		processedExpr = "NOW()"
+		processedExpr = "CURRENT_TIMESTAMP"
 	}
 	row := queryer.QueryRowContext(ctx, `
 		INSERT INTO prompt_audit_jobs (
@@ -351,7 +350,7 @@ func insertEvent(ctx context.Context, queryer sqlQueryer, jobID int64, snapshot 
 			scanner_backend,scanner_version,guard_endpoint_id,policy_id,policy_version,config_version,chunk_total,latency_ms,
 			full_prompt
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-			$20::jsonb,$21::jsonb,$22::jsonb,$23::jsonb,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+			$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
 		RETURNING `+eventDetailColumns("prompt_audit_events"),
 		jobID, snapshot.RequestID, nullableID(snapshot.UserID), snapshot.UsernameSnapshot, snapshot.UserEmailSnapshot,
 		nullableID(snapshot.APIKeyID), snapshot.APIKeyNameSnapshot, snapshot.GroupID, snapshot.GroupName,

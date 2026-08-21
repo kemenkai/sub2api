@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -16,11 +15,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
-
-const promptAuditRedisTestEnv = "PROMPT_AUDIT_TEST_REDIS_ADDR"
 
 type postgresPromptAuditSettingRepository struct{ db *sql.DB }
 
@@ -136,20 +132,13 @@ func waitForConfigVersion(t *testing.T, manager *ConfigManager, version int64, t
 }
 
 func TestPromptAuditConfigCASSecretRoundTripInvalidationAndTTL(t *testing.T) {
-	redisAddress := strings.TrimSpace(os.Getenv(promptAuditRedisTestEnv))
-	if redisAddress == "" {
-		t.Skip(promptAuditRedisTestEnv + " is not set")
-	}
 	db := openPromptAuditIntegrationDB(t)
 	settingRepo := postgresPromptAuditSettingRepository{db: db}
 	require.NoError(t, settingRepo.Set(context.Background(), SettingKeyRiskControl, "true"))
 	encryptor := promptAuditTestEncryptor(t)
-	redisClient := redis.NewClient(&redis.Options{Addr: redisAddress})
-	t.Cleanup(func() { require.NoError(t, redisClient.Close()) })
-	require.NoError(t, redisClient.Ping(context.Background()).Err())
 
-	managerOne := NewConfigManager(db, settingRepo, redisClient, encryptor, testTotpKeyConfig())
-	managerTwo := NewConfigManager(db, settingRepo, redisClient, encryptor, testTotpKeyConfig())
+	managerOne := NewConfigManager(db, settingRepo, encryptor, testTotpKeyConfig())
+	managerTwo := NewConfigManager(db, settingRepo, encryptor, testTotpKeyConfig())
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	require.NoError(t, managerOne.Start(ctx))
@@ -158,9 +147,6 @@ func TestPromptAuditConfigCASSecretRoundTripInvalidationAndTTL(t *testing.T) {
 		require.NoError(t, managerOne.Shutdown(context.Background()))
 		require.NoError(t, managerTwo.Shutdown(context.Background()))
 	})
-	require.Eventually(t, func() bool {
-		return redisClient.PubSubNumSub(context.Background(), ConfigInvalidationChannel).Val()[ConfigInvalidationChannel] >= 2
-	}, 2*time.Second, 20*time.Millisecond)
 
 	const canary = "GUARD_TOKEN_CANARY_SECRET_4_CONFIG"
 	public, err := managerOne.Save(context.Background(), promptAuditUpdateRequest(1, 1, canary), 101)
@@ -170,7 +156,8 @@ func TestPromptAuditConfigCASSecretRoundTripInvalidationAndTTL(t *testing.T) {
 	publicJSON, err := json.Marshal(public)
 	require.NoError(t, err)
 	require.NotContains(t, string(publicJSON), canary)
-	waitForConfigVersion(t, managerTwo, 2, 2*time.Second)
+	// 单进程部署：不再有 pub/sub 即时广播，managerTwo 通过 5 秒 refresh loop 收敛。
+	waitForConfigVersion(t, managerTwo, 2, 7*time.Second)
 
 	raw, err := settingRepo.GetValue(context.Background(), SettingKeyPromptAuditConfig)
 	require.NoError(t, err)
@@ -215,12 +202,13 @@ func TestPromptAuditConfigCASSecretRoundTripInvalidationAndTTL(t *testing.T) {
 	}
 	require.Equal(t, 1, succeeded)
 	require.Equal(t, 1, conflicted)
-	waitForConfigVersion(t, managerOne, 3, 2*time.Second)
-	waitForConfigVersion(t, managerTwo, 3, 2*time.Second)
+	// 胜出的 manager 已就地安装快照；落败者通过 5 秒 refresh loop 收敛。
+	waitForConfigVersion(t, managerOne, 3, 7*time.Second)
+	waitForConfigVersion(t, managerTwo, 3, 7*time.Second)
 
-	// A manager without Redis subscriptions must still converge through the
-	// bounded five-second refresh loop.
-	ttlManager := NewConfigManager(db, settingRepo, nil, encryptor, testTotpKeyConfig())
+	// 新启动的 manager 通过 Start 时的同步 Reload 即刻拿到最新版本，
+	// 之后的变更通过 bounded five-second refresh loop 收敛。
+	ttlManager := NewConfigManager(db, settingRepo, encryptor, testTotpKeyConfig())
 	require.NoError(t, ttlManager.Start(ctx))
 	t.Cleanup(func() { require.NoError(t, ttlManager.Shutdown(context.Background())) })
 	waitForConfigVersion(t, ttlManager, 3, time.Second)
@@ -228,17 +216,4 @@ func TestPromptAuditConfigCASSecretRoundTripInvalidationAndTTL(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(4), updated.ConfigVersion)
 	waitForConfigVersion(t, ttlManager, 4, 7*time.Second)
-
-	// Redis publication failure is observable degradation, not a rollback of a
-	// successfully committed PostgreSQL config.
-	deadRedis := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: 0, DialTimeout: 30 * time.Millisecond, ReadTimeout: 30 * time.Millisecond, WriteTimeout: 30 * time.Millisecond})
-	t.Cleanup(func() { _ = deadRedis.Close() })
-	degraded := NewConfigManager(db, settingRepo, deadRedis, encryptor, testTotpKeyConfig())
-	require.NoError(t, degraded.Reload(context.Background()))
-	degradedSaved, err := degraded.Save(context.Background(), promptAuditUpdateRequest(4, 6, ""), 401)
-	require.NoError(t, err)
-	require.Equal(t, int64(5), degradedSaved.ConfigVersion)
-	active, ok := degraded.Active()
-	require.True(t, ok)
-	require.Equal(t, int64(5), active.ConfigVersion)
 }

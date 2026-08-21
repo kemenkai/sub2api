@@ -15,8 +15,8 @@ FRONTEND_CRITICAL_VITEST := \
 	src/features/channel-monitor-v2/__tests__/monitorFormat.spec.ts \
 	src/features/channel-monitor-v2/__tests__/monitorZoom.spec.ts
 
-# 一键编译前后端
-build: build-backend build-frontend
+# 一键编译前后端（前端必须先构建，产物经 -tags embed 嵌入后端二进制）
+build: build-frontend build-backend
 
 # 编译后端（复用 backend/Makefile）
 build-backend:

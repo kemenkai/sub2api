@@ -15,6 +15,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +31,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
@@ -71,19 +73,33 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 
 const postgresParameterBatchSize = 50000
 
-const codexFingerprintSeedCanonicalPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 const codexFingerprintNilSeed = "00000000-0000-0000-0000-000000000000"
+
+// codexFingerprintSeedGlob 是 PG 正则 codexFingerprintSeedCanonicalPattern 的
+// SQLite GLOB 等价物（全串匹配、大小写敏感，与正则的小写 hex 口径一致）。
+var codexFingerprintSeedGlob = func() string {
+	hexClass := "[0-9a-f]"
+	repeat := func(n int) string { return strings.Repeat(hexClass, n) }
+	return repeat(8) + "-" + repeat(4) + "-" + repeat(4) + "-" + repeat(4) + "-" + repeat(12)
+}()
+
+// sqliteNewUUIDv4 生成 UUIDv4 文本的 SQL 表达式（替代 PG 的 gen_random_uuid()）。
+// 需要按行生成随机值，无法改用 Go 侧固定参数。
+const sqliteNewUUIDv4 = `(lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || ` +
+	`substr(lower(hex(randomblob(2))), 2) || '-' || ` +
+	`substr('89ab', abs(random()) % 4 + 1, 1) || substr(lower(hex(randomblob(2))), 2) || '-' || ` +
+	`lower(hex(randomblob(6))))`
 
 func codexFingerprintSeedValidSQL(extraExpr string) string {
 	value := "(" + extraExpr + " ->> 'codex_fingerprint_seed')"
-	return "(" + value + " ~ '" + codexFingerprintSeedCanonicalPattern + "' AND " + value + " <> '" + codexFingerprintNilSeed + "')"
+	return "(" + value + " GLOB '" + codexFingerprintSeedGlob + "' AND " + value + " <> '" + codexFingerprintNilSeed + "')"
 }
 
 func ensureCodexFingerprintSeedSQL(extraExpr string) string {
 	return "CASE WHEN platform = 'openai' AND type = 'oauth' THEN " +
-		"jsonb_set(" + extraExpr + ", '{codex_fingerprint_seed}', " +
+		"json_set(" + extraExpr + ", '$.codex_fingerprint_seed', " +
 		"CASE WHEN " + codexFingerprintSeedValidSQL("extra") +
-		" THEN to_jsonb(extra ->> 'codex_fingerprint_seed') ELSE to_jsonb(gen_random_uuid()::text) END, true) " +
+		" THEN extra ->> 'codex_fingerprint_seed' ELSE " + sqliteNewUUIDv4 + " END) " +
 		"ELSE " + extraExpr + " END"
 }
 
@@ -492,6 +508,14 @@ func (r *accountRepository) updateAccount(
 	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
 		return err
 	}
+	// 触发器移植（原 PG 迁移 175 的 accounts_propagate_openai_long_context_billing_extra）：
+	// openai 母账号的 platform/extra 更新后，把 openai_long_context_billing_enabled
+	// 同步到其 spark 影子账号，并对实际变化的影子补发 account_changed 事件。
+	if account.Platform == service.PlatformOpenAI && account.ParentAccountID == nil {
+		if err := propagateOpenAILongContextBillingToShadows(ctx, client, account.ID, account.IsOpenAILongContextBillingEnabled()); err != nil {
+			return err
+		}
+	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
 			return err
@@ -623,19 +647,19 @@ func lockAndMergeAccountProbeExtra(
 		SELECT
 			platform = $2
 			AND type = $3
-			AND credentials = $4::jsonb
-			AND proxy_id IS NOT DISTINCT FROM $5,
+			AND credentials = $4
+			AND proxy_id IS $5,
 			COALESCE(
 				platform IN ('openai', 'anthropic')
 				AND $2 IN ('openai', 'anthropic')
 				AND type = 'apikey'
 				AND $3 = 'apikey'
-				AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key'
+				AND credentials -> 'api_key' IS $4 -> 'api_key'
 				AND `+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
-				AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
+				AND `+ollamaCloudBaseURLMatchesSQL("$4 ->> 'base_url'")+`,
 				false
 			),
-			proxy_id IS NOT DISTINCT FROM $5,
+			proxy_id IS $5,
 			extra -> 'upstream_billing_probe_enabled',
 			extra -> 'upstream_billing_rate_sync_enabled',
 			extra -> 'upstream_billing_probe',
@@ -644,7 +668,6 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'ollama_cloud_usage_snapshot'
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
-		FOR NO KEY UPDATE
 	`, account.ID, account.Platform, account.Type, string(credentials), proxyID)
 	if err != nil {
 		return nil, err
@@ -810,35 +833,35 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
-			credentials = $1::jsonb,
+			credentials = $1,
 			extra = CASE
-				-- 凭证整体未变化 ⇒ Ollama 组身份必然未变化；顶层 DISTINCT 守卫防止
+				-- 凭证整体未变化 ⇒ Ollama 组身份必然未变化；顶层守卫防止
 				-- 非 Ollama 账号的无变化持久化误清探测快照或重写 NULL extra。
 				WHEN platform IN ('openai', 'anthropic')
 					AND type = 'apikey'
-					AND credentials IS DISTINCT FROM $1::jsonb
+					AND credentials IS NOT $1
 					AND (
-						credentials -> 'api_key' IS DISTINCT FROM $1::jsonb -> 'api_key'
+						credentials -> 'api_key' IS NOT $1 -> 'api_key'
 						OR NOT (
 							`+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
-							AND `+ollamaCloudBaseURLMatchesSQL("$1::jsonb ->> 'base_url'")+`
+							AND `+ollamaCloudBaseURLMatchesSQL("$1 ->> 'base_url'")+`
 						)
 					)
-				THEN COALESCE(extra, '{}'::jsonb)
-					- 'upstream_billing_probe'
-					- 'ollama_cloud_usage_session'
-					- 'ollama_cloud_usage_auto_refresh'
-					- 'ollama_cloud_usage_snapshot'
+				THEN json_remove(COALESCE(extra, '{}'),
+					'$.upstream_billing_probe',
+					'$.ollama_cloud_usage_session',
+					'$.ollama_cloud_usage_auto_refresh',
+					'$.ollama_cloud_usage_snapshot')
 				-- 上游倍率探测已放宽到全部 API-key 平台：凭证变化即视为探测
 				-- 身份变化，丢弃 stale 快照。
 				WHEN type = 'apikey'
-					AND credentials IS DISTINCT FROM $1::jsonb
-				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
+					AND credentials IS NOT $1
+				THEN json_remove(COALESCE(extra, '{}'), '$.upstream_billing_probe')
 				ELSE extra
 			END,
-			updated_at = NOW()
+			updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL
-	`, string(payload), id)
+	`, string(payload), id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -911,6 +934,7 @@ func (r *accountRepository) List(ctx context.Context, params pagination.Paginati
 
 func (r *accountRepository) accountListFilteredQuery(platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
 	q := r.client.Account.Query()
+	now := time.Now()
 
 	if platform != "" {
 		q = q.Where(dbaccount.PlatformEQ(platform))
@@ -932,7 +956,7 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 					col := s.C("temp_unschedulable_until")
 					s.Where(entsql.Or(
 						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
+						entsql.LTE(col, sqlNowArg(now)),
 					))
 				}),
 			)
@@ -944,7 +968,7 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 					col := s.C("temp_unschedulable_until")
 					s.Where(entsql.Or(
 						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
+						entsql.LTE(col, sqlNowArg(now)),
 					))
 				}),
 			)
@@ -955,7 +979,7 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 					col := s.C("temp_unschedulable_until")
 					s.Where(entsql.And(
 						entsql.Not(entsql.IsNull(col)),
-						entsql.GT(col, entsql.Expr("NOW()")),
+						entsql.GT(col, sqlNowArg(now)),
 					))
 				}),
 			)
@@ -971,7 +995,7 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 					col := s.C("temp_unschedulable_until")
 					s.Where(entsql.Or(
 						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
+						entsql.LTE(col, sqlNowArg(now)),
 					))
 				}),
 			)
@@ -1014,6 +1038,10 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 	total, err := q.Clone().Count(ctx)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if strings.EqualFold(strings.TrimSpace(params.SortBy), "upstream_billing_rate") {
+		return r.listWithUpstreamBillingRateSort(ctx, q, params, total)
 	}
 
 	accountsQuery := q.
@@ -1081,20 +1109,8 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 func accountListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
 	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
 	sortOrder := params.NormalizedSortOrder(pagination.SortOrderAsc)
-	if sortBy == "upstream_billing_rate" {
-		direction := "ASC"
-		tieOrder := entsql.Asc
-		if sortOrder == pagination.SortOrderDesc {
-			direction = "DESC"
-			tieOrder = entsql.Desc
-		}
-		return []func(*entsql.Selector){func(s *entsql.Selector) {
-			extra := s.C(dbaccount.FieldExtra)
-			expression := upstreamBillingRateSortExpression(extra)
-			s.OrderExpr(entsql.Expr(expression + " " + direction + " NULLS LAST"))
-			s.OrderBy(tieOrder(s.C(dbaccount.FieldID)))
-		}}
-	}
+	// upstream_billing_rate 排序涉及 PG 专有的 jsonpath/时区表达式，
+	// SQLite 下在 ListWithFilters 里走 Go 侧排序分支，不进入这里。
 
 	field := dbaccount.FieldName
 	defaultOrder := true
@@ -1136,38 +1152,142 @@ func accountListOrder(params pagination.PaginationParams) []func(*entsql.Selecto
 	return []func(*entsql.Selector){dbent.Asc(field), dbent.Asc(dbaccount.FieldID)}
 }
 
-func upstreamBillingRateSortExpression(extra string) string {
-	status := extra + " #>> '{upstream_billing_probe,status}'"
-	effectiveJSON := extra + " #> '{upstream_billing_probe,data,effective_rate_multiplier}'"
-	effective := extra + " #>> '{upstream_billing_probe,data,effective_rate_multiplier}'"
-	resolvedJSON := extra + " #> '{upstream_billing_probe,data,resolved_rate_multiplier}'"
-	resolved := extra + " #>> '{upstream_billing_probe,data,resolved_rate_multiplier}'"
-	peakEnabledJSON := extra + " #> '{upstream_billing_probe,data,peak_rate_enabled}'"
-	peakEnabled := extra + " #>> '{upstream_billing_probe,data,peak_rate_enabled}'"
-	peakStart := extra + " #>> '{upstream_billing_probe,data,peak_start}'"
-	peakEnd := extra + " #>> '{upstream_billing_probe,data,peak_end}'"
-	peakMultiplierJSON := extra + " #> '{upstream_billing_probe,data,peak_rate_multiplier}'"
-	peakMultiplier := extra + " #>> '{upstream_billing_probe,data,peak_rate_multiplier}'"
-	peakMultiplierValue := "(CASE WHEN jsonb_typeof(" + peakMultiplierJSON + ") = 'number' THEN (" + peakMultiplier + ")::numeric END)"
-	billingScope := extra + " #>> '{upstream_billing_probe,data,billing_scope}'"
-	timezone := extra + " #>> '{upstream_billing_probe,data,timezone}'"
-	validClock := "'^([01][0-9]|2[0-3]):[0-5][0-9]$'"
-	startMinute := "(CASE WHEN " + peakStart + " ~ " + validClock + " THEN split_part(" + peakStart + ", ':', 1)::numeric * 60 + split_part(" + peakStart + ", ':', 2)::numeric END)"
-	endMinute := "(CASE WHEN " + peakEnd + " ~ " + validClock + " THEN split_part(" + peakEnd + ", ':', 1)::numeric * 60 + split_part(" + peakEnd + ", ':', 2)::numeric END)"
-	localMinute := "(EXTRACT(HOUR FROM (CURRENT_TIMESTAMP AT TIME ZONE (" + timezone + "))) * 60 + EXTRACT(MINUTE FROM (CURRENT_TIMESTAMP AT TIME ZONE (" + timezone + "))))"
-	validPeakWindow := peakStart + " ~ " + validClock + " AND " +
-		peakEnd + " ~ " + validClock + " AND " +
-		startMinute + " < " + endMinute
-	validPeakConfig := validPeakWindow + " AND " + peakMultiplierValue + " >= 0 AND " +
-		"EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = " + timezone + ")"
-	dynamicRate := "CASE WHEN " + peakEnabled + " = 'false' THEN (" + resolved + ")::numeric WHEN " + peakEnabled + " = 'true' AND " + validPeakConfig +
-		" THEN (" + resolved + ")::numeric * CASE WHEN " + localMinute + " >= " + startMinute + " AND " + localMinute + " < " + endMinute +
-		" THEN " + peakMultiplierValue + " ELSE 1 END ELSE NULL END"
-	legacySnapshot := "jsonb_typeof(" + resolvedJSON + ") IS NULL AND jsonb_typeof(" + peakEnabledJSON + ") IS NULL"
+// upstreamBillingEffectiveRate 复刻 PG upstreamBillingRateSortExpression 的语义
+// （PG 版依赖 jsonpath 类型判断与时区换算，SQLite 无法表达，移到 Go 计算）。
+// 返回 nil 表示该账号倍率未知（对应 PG 表达式为 NULL，排序 NULLS LAST）。
+func upstreamBillingEffectiveRate(extra map[string]any, now time.Time) *float64 {
+	probe, ok := extra["upstream_billing_probe"].(map[string]any)
+	if !ok || probe == nil {
+		return nil
+	}
+	status, _ := probe["status"].(string)
+	if status != "ok" && status != "failed" {
+		return nil
+	}
+	data, _ := probe["data"].(map[string]any)
+	resolvedRaw, resolvedPresent := data["resolved_rate_multiplier"]
+	effectiveRaw, effectivePresent := data["effective_rate_multiplier"]
+	peakEnabledRaw, peakEnabledPresent := data["peak_rate_enabled"]
+	resolved, resolvedOK := resolvedRaw.(float64)
+	effective, effectiveOK := effectiveRaw.(float64)
+	// PG 守卫：resolved/effective 至少一个是 JSON number；null 字面量不算。
+	resolvedIsNumber := resolvedPresent && resolvedRaw != nil && resolvedOK
+	effectiveIsNumber := effectivePresent && effectiveRaw != nil && effectiveOK
+	if !resolvedIsNumber && !effectiveIsNumber {
+		return nil
+	}
+	peakEnabled, peakIsBool := peakEnabledRaw.(bool)
+	peakEnabledIsBool := peakEnabledPresent && peakEnabledRaw != nil && peakIsBool
+	if resolvedIsNumber && peakEnabledIsBool {
+		billingScope, _ := data["billing_scope"].(string)
+		if billingScope != "token" {
+			return nil
+		}
+		rate := resolved
+		if peakEnabled {
+			multiplier, valid := upstreamBillingPeakMultiplier(data, now)
+			if !valid {
+				return nil
+			}
+			rate *= multiplier
+		}
+		return &rate
+	}
+	// legacy 快照：resolved 与 peak_rate_enabled 均缺失时回退 effective。
+	resolvedMissing := !resolvedPresent || resolvedRaw == nil
+	peakEnabledMissing := !peakEnabledPresent || peakEnabledRaw == nil
+	if resolvedMissing && peakEnabledMissing && effectiveIsNumber {
+		return &effective
+	}
+	return nil
+}
 
-	return "CASE WHEN " + status + " IN ('ok', 'failed') AND (jsonb_typeof(" + resolvedJSON + ") = 'number' OR jsonb_typeof(" + effectiveJSON + ") = 'number') THEN CASE WHEN jsonb_typeof(" +
-		resolvedJSON + ") = 'number' AND jsonb_typeof(" + peakEnabledJSON + ") = 'boolean' THEN CASE WHEN " + billingScope + " = 'token' THEN " + dynamicRate + " ELSE NULL END WHEN " + legacySnapshot +
-		" AND jsonb_typeof(" + effectiveJSON + ") = 'number' THEN (" + effective + ")::numeric END END"
+var clockPattern = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+
+// upstreamBillingPeakMultiplier 计算高峰窗口倍率：配置非法时 valid=false
+// （对应 PG 的 validPeakConfig 判定：合法时钟、start<end、倍率 >= 0、时区存在）。
+func upstreamBillingPeakMultiplier(data map[string]any, now time.Time) (float64, bool) {
+	peakStart, _ := data["peak_start"].(string)
+	peakEnd, _ := data["peak_end"].(string)
+	peakMultiplier, multOK := data["peak_rate_multiplier"].(float64)
+	timezoneName, _ := data["timezone"].(string)
+	if !clockPattern.MatchString(peakStart) || !clockPattern.MatchString(peakEnd) {
+		return 0, false
+	}
+	if !multOK || peakMultiplier < 0 {
+		return 0, false
+	}
+	loc, err := time.LoadLocation(timezoneName)
+	if err != nil {
+		return 0, false
+	}
+	startMinute := clockMinutes(peakStart)
+	endMinute := clockMinutes(peakEnd)
+	if startMinute >= endMinute {
+		return 0, false
+	}
+	localNow := now.In(loc)
+	localMinute := localNow.Hour()*60 + localNow.Minute()
+	if localMinute >= startMinute && localMinute < endMinute {
+		return peakMultiplier, true
+	}
+	return 1, true
+}
+
+func clockMinutes(clock string) int {
+	hour, _ := strconv.Atoi(clock[:2])
+	minute, _ := strconv.Atoi(clock[3:5])
+	return hour*60 + minute
+}
+
+// listWithUpstreamBillingRateSort 是 sortBy=upstream_billing_rate 的 Go 侧排序分页
+// （参照 group_repo.listWithAccountCountSort 的做法：全量取出、Go 排序、内存分页）。
+func (r *accountRepository) listWithUpstreamBillingRateSort(ctx context.Context, q *dbent.AccountQuery, params pagination.PaginationParams, total int) ([]service.Account, *pagination.PaginationResult, error) {
+	accounts, err := q.Clone().All(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	outAccounts, err := r.accountsToService(ctx, accounts)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now()
+	type rateEntry struct {
+		account service.Account
+		rate    *float64
+	}
+	entries := make([]rateEntry, len(outAccounts))
+	for i := range outAccounts {
+		entries[i] = rateEntry{account: outAccounts[i], rate: upstreamBillingEffectiveRate(outAccounts[i].Extra, now)}
+	}
+	sortOrder := params.NormalizedSortOrder(pagination.SortOrderAsc)
+	sort.SliceStable(entries, func(i, j int) bool {
+		ri, rj := entries[i].rate, entries[j].rate
+		// NULLS LAST（两个方向一致）
+		if (ri == nil) != (rj == nil) {
+			return rj == nil
+		}
+		if ri != nil && rj != nil && *ri != *rj {
+			if sortOrder == pagination.SortOrderDesc {
+				return *ri > *rj
+			}
+			return *ri < *rj
+		}
+		if sortOrder == pagination.SortOrderDesc {
+			return entries[i].account.ID > entries[j].account.ID
+		}
+		return entries[i].account.ID < entries[j].account.ID
+	})
+	sorted := make([]service.Account, len(entries))
+	for i := range entries {
+		sorted[i] = entries[i].account
+	}
+	page := paginateSlice(sorted, params)
+	if page == nil {
+		page = []service.Account{}
+	}
+	return page, paginationResultFromTotal(int64(total), params), nil
 }
 
 func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
@@ -1202,17 +1322,22 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 		return nil, errors.New("oauth refresh candidate page limit must be between 1 and 1000")
 	}
 
-	// (cond) IS NOT TRUE 把 NULL 和 FALSE 都视为"可被刷新"。直接写
-	// NOT (a AND b) 在 PG 三值逻辑下会把 a 或 b 为 NULL 的行（即绝大多数
-	// 健康账号：temp_unschedulable_until=NULL）也排除，导致后台 token
-	// 刷新工作器漏掉所有正常账号 → access_token 到期后请求开始 401。
+	// (cond) IS NOT TRUE 把 NULL 和 FALSE 都视为"可被刷新"。
+	// platform 数组改 IN (...) 展开；时间比较用 Go 传参保证与列格式一致。
+	n := len(options.Platforms)
+	args := make([]any, 0, n+3)
+	for _, p := range options.Platforms {
+		args = append(args, p)
+	}
+	afterIDParam := "$" + itoa(n+1)
+	args = append(args, options.AfterID)
 	query := `
 		SELECT id
 		FROM accounts
 		WHERE deleted_at IS NULL
 			AND schedulable = TRUE
-			AND platform = ANY($1)
-			AND id > $2`
+			AND platform IN (` + inClause(1, n) + `)
+			AND id > ` + afterIDParam
 	if options.ActiveOnly {
 		query += `
 			AND status = 'active'`
@@ -1226,21 +1351,23 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 	}
 	if options.RequireRefreshToken {
 		query += `
-			AND credentials ? 'refresh_token'
-			AND btrim(credentials->>'refresh_token') <> ''`
+			AND json_type(credentials, '$.refresh_token') IS NOT NULL
+			AND trim(credentials->>'refresh_token') <> ''`
 	}
 	if options.ExcludeRetryCooldown {
 		query += `
 			AND (
-				temp_unschedulable_until > NOW()
+				temp_unschedulable_until > $` + itoa(len(args)+1) + `
 				AND temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'
 			) IS NOT TRUE`
+		args = append(args, time.Now())
 	}
 	query += `
 		ORDER BY id ASC
-		LIMIT $3`
+		LIMIT $` + itoa(len(args)+1)
+	args = append(args, options.Limit)
 
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(options.Platforms), options.AfterID, options.Limit)
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1327,19 +1454,20 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 	}
 
 	ids := make([]int64, 0, len(updates))
-	args := make([]any, 0, len(updates)*2+1)
+	args := make([]any, 0, len(updates)*2+2)
 	caseSQL := "UPDATE accounts SET last_used_at = CASE id"
 
 	idx := 1
 	for id, ts := range updates {
-		caseSQL += " WHEN $" + itoa(idx) + " THEN $" + itoa(idx+1) + "::timestamptz"
+		caseSQL += " WHEN $" + itoa(idx) + " THEN $" + itoa(idx+1)
 		args = append(args, id, ts)
 		ids = append(ids, id)
 		idx += 2
 	}
 
-	caseSQL += " END, updated_at = NOW() WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
-	args = append(args, pq.Array(ids))
+	caseSQL += " END, updated_at = $" + itoa(idx) + " WHERE id IN (" + inClause(idx+1, len(ids)) + ") AND deleted_at IS NULL"
+	args = append(args, time.Now())
+	args = append(args, int64Args(ids)...)
 
 	_, err := r.sql.ExecContext(ctx, caseSQL, args...)
 	if err != nil {
@@ -1373,49 +1501,110 @@ func (r *accountRepository) SetError(ctx context.Context, id int64, errorMsg str
 	return nil
 }
 
+// execAccountConditionalUpdateWithOutbox 替代 PG 的写 CTE
+// （WITH updated AS (UPDATE ... RETURNING) INSERT INTO scheduler_outbox SELECT ...）。
+// SQLite 不支持写 CTE，改为同一事务内 UPDATE ... RETURNING + INSERT 两条语句，
+// 保持“durable invalidation 失败则凭证更新一并回滚”的原子性。
+// 返回 matched=false 表示条件未命中（PG 版 RowsAffected==0）。
+func (r *accountRepository) execAccountConditionalUpdateWithOutbox(ctx context.Context, updateSQL string, updateArgs []any, eventType string) (bool, error) {
+	if r == nil || r.sql == nil {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+
+	contextTx := dbent.TxFromContext(ctx)
+	client := r.client
+	var tx *dbent.Tx
+	if contextTx != nil {
+		client = contextTx.Client()
+	} else {
+		var err error
+		tx, err = r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return false, err
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			client = tx.Client()
+		}
+	}
+
+	rows, err := client.QueryContext(ctx, updateSQL, updateArgs...)
+	if err != nil {
+		return false, err
+	}
+	ids := make([]int64, 0, 1)
+	scanErr := func() error {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	}()
+	if scanErr != nil {
+		return false, scanErr
+	}
+	if len(ids) == 0 {
+		return false, nil
+	}
+	for _, id := range ids {
+		if _, err := client.ExecContext(ctx, `
+			INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+			VALUES ($1, $2, NULL, NULL)
+		`, eventType, id); err != nil {
+			return false, err
+		}
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func (r *accountRepository) SetGrokCredentialErrorIfMatch(
 	ctx context.Context,
 	id int64,
 	snapshot service.GrokCredentialMutationSnapshot,
 	errorMsg string,
 ) (bool, error) {
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
 		SET status = $1,
 			error_message = $2,
 			schedulable = false,
-			updated_at = NOW()
+			updated_at = $10
 		WHERE a.id = $3
 			AND a.deleted_at IS NULL
 			AND a.status = $4
 			AND a.platform = $5
 			AND a.type = $6
 			AND a.schedulable IS TRUE
-			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
-			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
-			AND (a.overload_until IS NULL OR a.overload_until <= NOW())
-			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > NOW())
-			AND a.credentials = $7::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $10)
+			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $10)
+			AND (a.overload_until IS NULL OR a.overload_until <= $10)
+			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > $10)
+			AND a.credentials = $7
+			AND a.proxy_id IS $8
 			AND ($2 <> $9 OR (
 				a.proxy_id IS NOT NULL AND NOT EXISTS (
 					SELECT 1 FROM proxies p WHERE p.id = a.proxy_id AND p.deleted_at IS NULL
 				)
 			))
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $10, updated.id, NULL, NULL FROM updated
-	`, service.StatusError, errorMsg, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+	`, []any{service.StatusError, errorMsg, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
 		snapshot.CredentialsJSON, snapshot.ProxyID, string(service.GrokCredentialReasonProxyInvalid),
-		service.SchedulerOutboxEventAccountChanged)
+		time.Now()}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
-		return false, err
+	if !matched {
+		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
 	return true, nil
@@ -1439,42 +1628,35 @@ func (r *accountRepository) SetGrokOAuthErrorIfCredentialsUnchanged(
 	if err != nil {
 		return false, err
 	}
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
 		SET status = $1,
 			error_message = $2,
 			schedulable = FALSE,
-			updated_at = NOW()
+			updated_at = $8
 		WHERE a.id = $3
 			AND a.deleted_at IS NULL
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7::jsonb
-			AND NULLIF(BTRIM(a.credentials->>'refresh_token'), '') IS NULL
+			AND a.credentials = $7
+			AND NULLIF(TRIM(a.credentials->>'refresh_token'), '') IS NULL
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $8, updated.id, NULL, NULL FROM updated
 	`,
-		service.StatusError,
-		errorMsg,
-		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
-		service.StatusActive,
-		string(expectedJSON),
-		service.SchedulerOutboxEventAccountChanged,
-	)
+		[]any{
+			service.StatusError,
+			errorMsg,
+			id,
+			service.PlatformGrok,
+			service.AccountTypeOAuth,
+			service.StatusActive,
+			string(expectedJSON),
+			time.Now(),
+		}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if rowsAffected == 0 {
+	if !matched {
 		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
@@ -1504,38 +1686,31 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	if err != nil {
 		return false, err
 	}
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
-		SET credentials = $1::jsonb,
-			updated_at = NOW()
+		SET credentials = $1,
+			updated_at = $7
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
 			AND a.platform = $3
 			AND a.type = $4
-			AND a.credentials = $5::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $6
+			AND a.credentials = $5
+			AND a.proxy_id IS $6
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $7, updated.id, NULL, NULL FROM updated
 	`,
-		string(credentialsJSON),
-		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
-		string(expectedJSON),
-		expectedProxyID,
-		service.SchedulerOutboxEventAccountChanged,
-	)
+		[]any{
+			string(credentialsJSON),
+			id,
+			service.PlatformGrok,
+			service.AccountTypeOAuth,
+			string(expectedJSON),
+			expectedProxyID,
+			time.Now(),
+		}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if rowsAffected == 0 {
+	if !matched {
 		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
@@ -1560,43 +1735,36 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 	if err != nil {
 		return false, err
 	}
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
 		SET status = $1,
 			error_message = $2,
 			schedulable = FALSE,
-			updated_at = NOW()
+			updated_at = $9
 		WHERE a.id = $3
 			AND a.deleted_at IS NULL
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND a.credentials = $7
+			AND a.proxy_id IS $8
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $9, updated.id, NULL, NULL FROM updated
 	`,
-		service.StatusError,
-		errorMsg,
-		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
-		service.StatusActive,
-		string(expectedJSON),
-		expectedProxyID,
-		service.SchedulerOutboxEventAccountChanged,
-	)
+		[]any{
+			service.StatusError,
+			errorMsg,
+			id,
+			service.PlatformGrok,
+			service.AccountTypeOAuth,
+			service.StatusActive,
+			string(expectedJSON),
+			expectedProxyID,
+			time.Now(),
+		}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if rowsAffected == 0 {
+	if !matched {
 		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
@@ -1621,43 +1789,36 @@ func (r *accountRepository) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnc
 	if err != nil {
 		return false, err
 	}
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
 		SET temp_unschedulable_until = $1,
 			temp_unschedulable_reason = $2,
-			updated_at = NOW()
+			updated_at = $9
 		WHERE a.id = $3
 			AND a.deleted_at IS NULL
 			AND a.platform = $4
 			AND a.type = $5
 			AND a.status = $6
-			AND a.credentials = $7::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND a.credentials = $7
+			AND a.proxy_id IS $8
 			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1)
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $9, updated.id, NULL, NULL FROM updated
 	`,
-		until,
-		reason,
-		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
-		service.StatusActive,
-		string(expectedJSON),
-		expectedProxyID,
-		service.SchedulerOutboxEventAccountChanged,
-	)
+		[]any{
+			until,
+			reason,
+			id,
+			service.PlatformGrok,
+			service.AccountTypeOAuth,
+			service.StatusActive,
+			string(expectedJSON),
+			expectedProxyID,
+			time.Now(),
+		}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if rowsAffected == 0 {
+	if !matched {
 		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
@@ -1952,22 +2113,22 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 			ag.group_id,
 			a.id AS account_id,
 			a.concurrency,
-			COALESCE(a.extra, '{}'::jsonb)::text AS extra,
+			COALESCE(a.extra, '{}') AS extra,
 			a.session_window_start,
 			a.session_window_end,
 			COALESCE(a.session_window_status, '') AS session_window_status
 		FROM account_groups ag
 		JOIN accounts a ON a.id = ag.account_id
-		WHERE ag.group_id = ANY($1)
+		WHERE ag.group_id IN (`+inClause(1, len(groupIDs))+`)
 			AND a.deleted_at IS NULL
-			AND a.status = $2
+			AND a.status = $`+itoa(len(groupIDs)+1)+`
 			AND a.schedulable = TRUE
-			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $3)
-			AND (a.expires_at IS NULL OR a.expires_at > $3 OR a.auto_pause_on_expired = FALSE)
-			AND (a.overload_until IS NULL OR a.overload_until <= $3)
-			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $3)
+			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $`+itoa(len(groupIDs)+2)+`)
+			AND (a.expires_at IS NULL OR a.expires_at > $`+itoa(len(groupIDs)+2)+` OR a.auto_pause_on_expired = FALSE)
+			AND (a.overload_until IS NULL OR a.overload_until <= $`+itoa(len(groupIDs)+2)+`)
+			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $`+itoa(len(groupIDs)+2)+`)
 		ORDER BY ag.group_id ASC, ag.priority ASC, a.priority ASC, a.id ASC
-	`, pq.Array(groupIDs), service.StatusActive, time.Now())
+	`, append(int64Args(groupIDs), service.StatusActive, time.Now())...)
 	if err != nil {
 		return nil, err
 	}
@@ -2252,20 +2413,19 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 	}
 
 	client := clientFromContext(ctx, r.client)
+	// PG 版为双层 jsonb_set（create_missing=true）；SQLite json_set 会自动补全
+	// 中间对象，单路径一次写入即可；路径参数化以原样保留 scope 中的特殊字符。
+	path := `$.model_rate_limits."` + strings.ReplaceAll(scope, `"`, `\"`) + `"`
 	result, err := client.ExecContext(
 		ctx,
-		`UPDATE accounts SET 
-			extra = jsonb_set(
-				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
-				ARRAY['model_rate_limits', $1]::text[],
-				$2::jsonb,
-				true
-			),
-			updated_at = NOW()
+		`UPDATE accounts SET
+			extra = json_set(COALESCE(extra, '{}'), $1, json($2)),
+			updated_at = $4
 		WHERE id = $3 AND deleted_at IS NULL`,
-		scope,
-		raw,
+		path,
+		string(raw),
 		id,
+		time.Now(),
 	)
 	if err != nil {
 		return err
@@ -2305,11 +2465,11 @@ func (r *accountRepository) SetTempUnschedulable(ctx context.Context, id int64, 
 		UPDATE accounts
 		SET temp_unschedulable_until = $1,
 			temp_unschedulable_reason = $2,
-			updated_at = NOW()
+			updated_at = $4
 		WHERE id = $3
 			AND deleted_at IS NULL
 			AND (temp_unschedulable_until IS NULL OR temp_unschedulable_until < $1)
-	`, until, reason, id)
+	`, until, reason, id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -2334,39 +2494,34 @@ func (r *accountRepository) SetGrokCredentialTempUnschedulableIfMatch(
 	until time.Time,
 	reason string,
 ) (bool, error) {
-	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
+	matched, err := r.execAccountConditionalUpdateWithOutbox(ctx, `
 		UPDATE accounts AS a
 		SET temp_unschedulable_until = CASE
 				WHEN a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1 THEN $1
 				ELSE a.temp_unschedulable_until
 			END,
 			temp_unschedulable_reason = $2,
-			updated_at = NOW()
+			updated_at = $9
 		WHERE a.id = $3
 			AND a.deleted_at IS NULL
 			AND a.status = $4
 			AND a.platform = $5
 			AND a.type = $6
 			AND a.schedulable IS TRUE
-			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= NOW())
-			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= NOW())
-			AND (a.overload_until IS NULL OR a.overload_until <= NOW())
-			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > NOW())
-			AND a.credentials = $7::jsonb
-			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $9)
+			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $9)
+			AND (a.overload_until IS NULL OR a.overload_until <= $9)
+			AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > $9)
+			AND a.credentials = $7
+			AND a.proxy_id IS $8
 		RETURNING a.id
-		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $9, updated.id, NULL, NULL FROM updated
-	`, until, reason, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
-		snapshot.CredentialsJSON, snapshot.ProxyID, service.SchedulerOutboxEventAccountChanged)
+	`, []any{until, reason, id, service.StatusActive, service.PlatformGrok, service.AccountTypeOAuth,
+		snapshot.CredentialsJSON, snapshot.ProxyID, time.Now()}, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
-		return false, err
+	if !matched {
+		return false, nil
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
 	return true, nil
@@ -2377,10 +2532,10 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 		UPDATE accounts
 		SET temp_unschedulable_until = NULL,
 			temp_unschedulable_reason = NULL,
-			updated_at = NOW()
+			updated_at = $2
 		WHERE id = $1
 			AND deleted_at IS NULL
-	`, id)
+	`, id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -2412,8 +2567,9 @@ func (r *accountRepository) ClearAntigravityQuotaScopes(ctx context.Context, id 
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(
 		ctx,
-		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - 'antigravity_quota_scopes', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
+		"UPDATE accounts SET extra = json_remove(COALESCE(extra, '{}'), '$.antigravity_quota_scopes'), updated_at = $2 WHERE id = $1 AND deleted_at IS NULL",
 		id,
+		time.Now(),
 	)
 	if err != nil {
 		return err
@@ -2436,8 +2592,9 @@ func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) 
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(
 		ctx,
-		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
+		"UPDATE accounts SET extra = json_remove(COALESCE(extra, '{}'), '$.model_rate_limits'), updated_at = $2 WHERE id = $1 AND deleted_at IS NULL",
 		id,
+		time.Now(),
 	)
 	if err != nil {
 		return err
@@ -2515,14 +2672,14 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 	rows, err := r.sql.QueryContext(ctx, `
 		UPDATE accounts
 		SET schedulable = FALSE,
-			updated_at = NOW()
+			updated_at = $2
 		WHERE deleted_at IS NULL
 			AND schedulable = TRUE
 			AND auto_pause_on_expired = TRUE
 			AND expires_at IS NOT NULL
 			AND expires_at <= $1
 		RETURNING id
-	`, now)
+	`, now, time.Now())
 	if err != nil {
 		return 0, err
 	}
@@ -2552,16 +2709,44 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 	return int64(len(accountIDs)), nil
 }
 
+// jsonShallowMergeSetSQL 生成 PG jsonb `||`（顶层键整体替换）的 SQLite 等价表达式：
+//
+//	json_set(<target>, '$."k1"', json($a), '$."k2"', json($b), ...)
+//
+// 不能用 json_patch：它是 RFC 7386 深合并，嵌套对象会保留被删旧键，与 PG `||`
+// 的顶层替换语义不同（计费/探测快照键必须整体覆盖）。返回表达式与下一个可用
+// 占位符序号；patch 的每个顶层值以 json.Marshal 文本按序追加到 args。
+func jsonShallowMergeSetSQL(targetExpr string, patch map[string]any, args *[]any, startIdx int) (string, int, error) {
+	keys := make([]string, 0, len(patch))
+	for key := range patch {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	sb.WriteString("json_set(")
+	sb.WriteString(targetExpr)
+	idx := startIdx
+	for _, key := range keys {
+		valueJSON, err := json.Marshal(patch[key])
+		if err != nil {
+			return "", 0, err
+		}
+		sb.WriteString(", '$.\"")
+		sb.WriteString(strings.ReplaceAll(key, `"`, `\"`))
+		sb.WriteString("\"', json($")
+		sb.WriteString(itoa(idx))
+		sb.WriteString(")")
+		*args = append(*args, string(valueJSON))
+		idx++
+	}
+	sb.WriteString(")")
+	return sb.String(), idx, nil
+}
+
 func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
 	if len(updates) == 0 {
 		return nil
-	}
-
-	// 使用 JSONB 合并操作实现原子更新，避免读-改-写的并发丢失更新问题
-	payload, err := json.Marshal(updates)
-	if err != nil {
-		return err
 	}
 
 	clearProbeSnapshot := upstreamBillingProbeExplicitlyDisabled(updates) || upstreamBillingProbeSnapshotClearRequested(updates)
@@ -2582,17 +2767,23 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 			client = tx.Client()
 		}
 	}
-	extraExpression := "COALESCE(extra, '{}'::jsonb) || $1::jsonb"
+	// PG: COALESCE(extra,'{}') || payload（顶层键整体替换）→ 逐键 json_set。
+	args := make([]any, 0, len(updates)+2)
+	extraExpression, nextIdx, err := jsonShallowMergeSetSQL("COALESCE(extra, '{}')", updates, &args, 1)
+	if err != nil {
+		return err
+	}
 	if clearProbeSnapshot {
-		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
+		extraExpression = "json_remove(" + extraExpression + ", '$.upstream_billing_probe')"
 	}
 	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
 		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
 	}
+	args = append(args, time.Now(), id)
 	result, err := client.ExecContext(
 		ctx,
-		"UPDATE accounts SET extra = "+extraExpression+", updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
-		string(payload), id,
+		"UPDATE accounts SET extra = "+extraExpression+", updated_at = $"+itoa(nextIdx)+" WHERE id = $"+itoa(nextIdx+1)+" AND deleted_at IS NULL",
+		args...,
 	)
 
 	if err != nil {
@@ -2605,6 +2796,21 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	}
 	if affected == 0 {
 		return service.ErrAccountNotFound
+	}
+	// 触发器移植（原 PG 迁移 175）：extra 合并写入显式携带 openai_long_context_billing_enabled
+	// 且目标是 openai 母账号时，同步到其 spark 影子账号并补发 outbox 事件。
+	if raw, ok := updates["openai_long_context_billing_enabled"]; ok {
+		if enabled, isBool := raw.(bool); isBool {
+			var platform string
+			var parentID sql.NullInt64
+			if qerr := scanSingleRow(ctx, client, "SELECT platform, parent_account_id FROM accounts WHERE id = $1 AND deleted_at IS NULL", []any{id}, &platform, &parentID); qerr != nil {
+				return qerr
+			} else if platform == service.PlatformOpenAI && !parentID.Valid {
+				if err := propagateOpenAILongContextBillingToShadows(ctx, client, id, enabled); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if durableSchedulerChange {
 		if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
@@ -2720,25 +2926,25 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
-			extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
+			extra = json_set(COALESCE(extra, '{}'), '$.upstream_billing_probe', json($1)),
 			rate_multiplier = CASE
-				WHEN $10::numeric IS NOT NULL
-					AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
-					AND extra @> '{"upstream_billing_rate_sync_enabled": true}'::jsonb
-				THEN $10::numeric
+				WHEN $10 IS NOT NULL
+					AND json_type(extra, '$.upstream_billing_probe_enabled') = 'true'
+					AND json_type(extra, '$.upstream_billing_rate_sync_enabled') = 'true'
+				THEN $10
 				ELSE rate_multiplier
 			END,
-			updated_at = NOW()
+			updated_at = $11
 		WHERE id = $2
 			AND platform = $3
 			AND type = $4
-			AND credentials = $5::jsonb
-			AND proxy_id IS NOT DISTINCT FROM $6
-			AND COALESCE(extra -> 'upstream_billing_probe', 'null'::jsonb) = $7::jsonb
-			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null'::jsonb) = $8::jsonb
-			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null'::jsonb) = $9::jsonb
+			AND credentials = $5
+			AND proxy_id IS $6
+			AND COALESCE(extra -> 'upstream_billing_probe', 'null') = $7
+			AND COALESCE(extra -> 'upstream_billing_probe_enabled', 'null') = $8
+			AND COALESCE(extra -> 'upstream_billing_rate_sync_enabled', 'null') = $9
 			AND deleted_at IS NULL
-	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier)
+	`, string(payload), account.ID, account.Platform, account.Type, string(credentials), proxyID, string(expectedSnapshotJSON), string(expectedEnabledJSON), string(expectedRateSyncEnabledJSON), rateMultiplier, time.Now())
 	if err != nil {
 		return err
 	}
@@ -2760,7 +2966,6 @@ func lockAndMatchProbeProxyIdentity(ctx context.Context, client *dbent.Client, a
 		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status
 		FROM proxies
 		WHERE id = $1 AND deleted_at IS NULL
-		FOR SHARE
 	`, *account.ProxyID)
 	if err != nil {
 		return false, err
@@ -2850,7 +3055,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		} else {
 			proxyPlaceholder := "$" + itoa(idx)
 			setClauses = append(setClauses, "proxy_id = "+proxyPlaceholder)
-			ollamaProxyIdentityChanged = "proxy_id IS DISTINCT FROM " + proxyPlaceholder
+			ollamaProxyIdentityChanged = "proxy_id IS NOT " + proxyPlaceholder
 			args = append(args, *updates.ProxyID)
 			idx++
 		}
@@ -2895,44 +3100,48 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		updates.Extra[service.UpstreamBillingProbeEnabledExtraKey] = *updates.ProbeEnabled
 	}
-	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
+	// JSON 需要按顶层键合并而非覆盖（PG `||` 语义），用逐键 json_set 保持旧行为。
 	credentialPlaceholder := ""
 	if len(updates.Credentials) > 0 {
-		payload, err := json.Marshal(updates.Credentials)
+		mergeExpr, nextIdx, err := jsonShallowMergeSetSQL("COALESCE(credentials, '{}')", updates.Credentials, &args, idx)
 		if err != nil {
 			return 0, err
 		}
-		credentialPlaceholder = "$" + itoa(idx)
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || "+credentialPlaceholder+"::jsonb")
-		args = append(args, payload)
-		idx++
+		// credentials 身份比对只看 patch 里的键，patch JSON 单独再存一份。
+		credentialPatch, err := json.Marshal(updates.Credentials)
+		if err != nil {
+			return 0, err
+		}
+		credentialPlaceholder = "$" + itoa(nextIdx)
+		args = append(args, string(credentialPatch))
+		idx = nextIdx + 1
+		setClauses = append(setClauses, "credentials = "+mergeExpr)
 	}
 
 	ollamaGroupIdentityChanges := make([]string, 0, 2)
 	if _, ok := updates.Credentials["api_key"]; ok {
-		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, "credentials -> 'api_key' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'api_key'")
+		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, "credentials -> 'api_key' IS NOT "+credentialPlaceholder+" -> 'api_key'")
 	}
 	if _, ok := updates.Credentials["base_url"]; ok {
 		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges,
 			"NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
-				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+")")
+				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+" ->> 'base_url'")+")")
 	}
 
 	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
-		extraExpression := "COALESCE(extra, '{}'::jsonb)"
+		extraExpression := "COALESCE(extra, '{}')"
 		if len(updates.Extra) > 0 {
-			payload, err := json.Marshal(updates.Extra)
+			mergeExpr, nextIdx, err := jsonShallowMergeSetSQL(extraExpression, updates.Extra, &args, idx)
 			if err != nil {
 				return 0, err
 			}
-			extraExpression += " || $" + itoa(idx) + "::jsonb"
-			args = append(args, payload)
-			idx++
+			extraExpression = mergeExpr
+			idx = nextIdx
 			if upstreamBillingProbeExplicitlyDisabled(updates.Extra) || upstreamBillingProbeSnapshotClearRequested(updates.Extra) {
-				extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
+				extraExpression = "json_remove(" + extraExpression + ", '$.upstream_billing_probe')"
 			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
-				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
+				extraExpression = "json_remove(" + extraExpression + ", '$.ollama_cloud_usage_snapshot')"
 			}
 		}
 		eligibleAccount := "platform IN ('openai', 'anthropic') AND type = 'apikey'"
@@ -2951,11 +3160,11 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if groupIdentityChanged != "" {
 			extraExpression = "CASE" +
-				" WHEN " + groupIdentityChanged + " THEN (" + extraExpression + ") - 'ollama_cloud_usage_session' - 'ollama_cloud_usage_auto_refresh' - 'ollama_cloud_usage_snapshot'" +
-				" WHEN " + snapshotIdentityChanged + " THEN (" + extraExpression + ") - 'ollama_cloud_usage_snapshot'" +
+				" WHEN " + groupIdentityChanged + " THEN json_remove(" + extraExpression + ", '$.ollama_cloud_usage_session', '$.ollama_cloud_usage_auto_refresh', '$.ollama_cloud_usage_snapshot')" +
+				" WHEN " + snapshotIdentityChanged + " THEN json_remove(" + extraExpression + ", '$.ollama_cloud_usage_snapshot')" +
 				" ELSE " + extraExpression + " END"
 		} else if snapshotIdentityChanged != "" {
-			extraExpression = "CASE WHEN " + snapshotIdentityChanged + " THEN (" + extraExpression + ") - 'ollama_cloud_usage_snapshot' ELSE " + extraExpression + " END"
+			extraExpression = "CASE WHEN " + snapshotIdentityChanged + " THEN json_remove(" + extraExpression + ", '$.ollama_cloud_usage_snapshot') ELSE " + extraExpression + " END"
 		}
 		if updates.EnsureCodexFingerprintSeed {
 			extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
@@ -2967,11 +3176,13 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		return 0, nil
 	}
 
-	setClauses = append(setClauses, "updated_at = NOW()")
-
-	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
-	args = append(args, pq.Array(ids))
+	setClauses = append(setClauses, "updated_at = $"+itoa(idx))
+	args = append(args, time.Now())
 	idx++
+
+	whereClause := " WHERE id IN (" + inClause(idx, len(ids)) + ") AND deleted_at IS NULL"
+	args = append(args, int64Args(ids)...)
+	idx += len(ids)
 	if updates.ProbeEnabled != nil {
 		whereClause += " AND type = $" + itoa(idx)
 		args = append(args, service.AccountTypeAPIKey)
@@ -3180,9 +3391,16 @@ func tempUnschedulablePredicate() dbpredicate.Account {
 		col := s.C("temp_unschedulable_until")
 		s.Where(entsql.Or(
 			entsql.IsNull(col),
-			entsql.LTE(col, entsql.Expr("NOW()")),
+			entsql.LTE(col, sqlNowArg(time.Now())),
 		))
 	})
+}
+
+// sqlNowArg 以绑定参数形式提供当前时间，替代 PG 的 NOW()。
+// ent 写入的时间列是驱动文本格式（本地时区），与 SQLite 的
+// CURRENT_TIMESTAMP（UTC 文本）不可直接比较，必须同格式传参。
+func sqlNowArg(now time.Time) *entsql.Predicate {
+	return entsql.P(func(b *entsql.Builder) { b.Arg(now) })
 }
 
 func notExpiredPredicate(now time.Time) dbpredicate.Account {
@@ -3437,10 +3655,7 @@ func itoa(v int) string {
 }
 
 // FindByExtraField 根据 extra 字段中的键值对查找账号。
-// 使用 PostgreSQL JSONB @> 操作符进行高效查询（需要 GIN 索引支持）。
-//
-// FindByExtraField finds accounts by key-value pairs in the extra field.
-// Uses PostgreSQL JSONB @> operator for efficient queries (requires GIN index).
+// 使用 sqljson.ValueEQ 生成方言无关的 JSON 路径过滤。
 func (r *accountRepository) FindByExtraField(ctx context.Context, key string, value any) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
 		Where(
@@ -3491,14 +3706,13 @@ func (r *accountRepository) FindByExtraField(ctx context.Context, key string, va
 }
 
 // ListDueUpstreamBillingProbeAccounts bounds result hydration and network work
-// to limit. PostgreSQL must still filter and order all enabled candidates;
+// to limit. The database must still filter and order all enabled candidates;
 // MATERIALIZED avoids repeating the defensive timestamp parse expression.
-// Go writes next_probe_at via RFC3339Nano (up to 9 fractional digits) while
-// jsonpath datetime() parses at most microseconds, so fractions beyond 6
-// digits are trimmed first — mirroring ListDueOllamaCloudUsageAccounts.
-// Without this, every nanosecond timestamp is treated as malformed and the
-// fail-open ordering pins the cycle to the lowest account IDs, starving the
-// rest of the pool.
+//
+// SQLite 移植说明：PG 版用正则 + jsonpath datetime() 防御性解析 next_probe_at
+// （Go 写 RFC3339Nano）；SQLite 用 unixepoch(x, 'subsec') 解析为 epoch 秒（REAL），
+// 非法值返回 NULL，同样落入 fail-open 分支。注意 unixepoch 可解析 PG 正则会拒绝的
+// 宽松格式（如纯日期）——该列只由 Go 写 RFC3339Nano，实际数据不受影响。
 func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Context, now time.Time, limit int) ([]service.Account, error) {
 	if limit <= 0 {
 		return []service.Account{}, nil
@@ -3507,66 +3721,46 @@ func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Cont
 		return nil, errors.New("account repository SQL executor not configured")
 	}
 
+	nowEpoch := float64(now.Unix()) + float64(now.Nanosecond())/1e9
 	rows, err := r.sql.QueryContext(ctx, `
 		WITH candidates AS (
 			SELECT
 				id,
-				extra #>> '{upstream_billing_probe,status}' AS probe_status,
-				extra #>> '{upstream_billing_probe,next_probe_at}' AS next_probe_at
+				extra -> 'upstream_billing_probe' ->> 'status' AS probe_status,
+				extra -> 'upstream_billing_probe' ->> 'next_probe_at' AS next_probe_at
 			FROM accounts
 			WHERE deleted_at IS NULL
 				AND status = 'active'
 				AND type = 'apikey'
-				AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
+				AND json_type(extra, '$.upstream_billing_probe_enabled') = 'true'
 		), parsed AS MATERIALIZED (
 			SELECT
 				id,
 				probe_status,
 				next_probe_at,
-				next_probe_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$' AS rfc3339_shape,
-				jsonb_path_query_first_tz(
-					jsonb_build_object(
-						'value',
-						replace(regexp_replace(regexp_replace(
-							next_probe_at,
-							'(\.[0-9]{6})[0-9]+(Z|[+-][0-9]{2}:[0-9]{2})$',
-							'\1\2'
-						), 'Z$', '+00:00'), 'T', ' ')
-					),
-					'$.value.datetime()',
-					'{}'::jsonb,
-					true
-				) #>> '{}' AS parsed_next_probe_at
+				unixepoch(next_probe_at, 'subsec') AS parsed_next_probe_at
 			FROM candidates
-		), normalized AS (
-			SELECT
-				id,
-				probe_status,
-				next_probe_at,
-				parsed_next_probe_at,
-				rfc3339_shape AND parsed_next_probe_at IS NOT NULL AS valid_next_probe_at
-			FROM parsed
 		)
 		SELECT id
-		FROM normalized
+		FROM parsed
 		WHERE probe_status NOT IN ('ok', 'unsupported', 'failed')
 			OR probe_status IS NULL
 			OR next_probe_at IS NULL
-			OR NOT valid_next_probe_at
-			OR CASE WHEN valid_next_probe_at THEN parsed_next_probe_at::timestamptz <= $1 ELSE FALSE END
+			OR parsed_next_probe_at IS NULL
+			OR parsed_next_probe_at <= $1
 		ORDER BY
 			CASE
 				WHEN probe_status NOT IN ('ok', 'unsupported', 'failed')
 					OR probe_status IS NULL
 					OR next_probe_at IS NULL
-					OR NOT valid_next_probe_at
+					OR parsed_next_probe_at IS NULL
 				THEN 0
 				ELSE 1
 			END ASC,
-			CASE WHEN valid_next_probe_at THEN parsed_next_probe_at::timestamptz END ASC NULLS FIRST,
+			parsed_next_probe_at ASC,
 			id ASC
 		LIMIT $2
-	`, now.UTC(), limit)
+	`, nowEpoch, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -3600,158 +3794,271 @@ func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Cont
 	return out, nil
 }
 
-// nowUTC is a SQL expression to generate a UTC RFC3339 timestamp string.
-const nowUTC = `to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+// quotaUsageTimestampFormat 与 PG 版 to_char(..., 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') 一致。
+const quotaUsageTimestampFormat = "2006-01-02T15:04:05.000000Z"
 
-// dailyExpiredExpr is a SQL expression that evaluates to TRUE when daily quota period has expired.
-// Supports both rolling (24h from start) and fixed (pre-computed reset_at) modes.
-const dailyExpiredExpr = `(
-	CASE WHEN COALESCE(extra->>'quota_daily_reset_mode', 'rolling') = 'fixed'
-	THEN NOW() >= COALESCE((extra->>'quota_daily_reset_at')::timestamptz, '1970-01-01'::timestamptz)
-	ELSE COALESCE((extra->>'quota_daily_start')::timestamptz, '1970-01-01'::timestamptz)
-		+ '24 hours'::interval <= NOW()
-	END
-)`
+// quotaResetTimestampFormat 与 PG 版 to_char(..., 'YYYY-MM-DD"T"HH24:MI:SS"Z"') 一致。
+const quotaResetTimestampFormat = "2006-01-02T15:04:05Z"
 
-// weeklyExpiredExpr is a SQL expression that evaluates to TRUE when weekly quota period has expired.
-const weeklyExpiredExpr = `(
-	CASE WHEN COALESCE(extra->>'quota_weekly_reset_mode', 'rolling') = 'fixed'
-	THEN NOW() >= COALESCE((extra->>'quota_weekly_reset_at')::timestamptz, '1970-01-01'::timestamptz)
-	ELSE COALESCE((extra->>'quota_weekly_start')::timestamptz, '1970-01-01'::timestamptz)
-		+ '168 hours'::interval <= NOW()
-	END
-)`
+// quotaExtraNumber 读取 extra 中的数值字段（PG 的 (extra->>'k')::numeric 等价物）。
+// 缺失/NULL → 0；非法值返回错误（与 PG cast 失败 abort 语义一致）。
+func quotaExtraNumber(extra map[string]any, key string) (float64, error) {
+	raw, ok := extra[key]
+	if !ok || raw == nil {
+		return 0, nil
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v, nil
+	case json.Number:
+		return v.Float64()
+	case string:
+		if v == "" {
+			return 0, nil
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, fmt.Errorf("account extra %q is not numeric: %q", key, v)
+		}
+		return f, nil
+	default:
+		return 0, fmt.Errorf("account extra %q has non-numeric type %T", key, raw)
+	}
+}
 
-// nextDailyResetAtExpr is a SQL expression to compute the next daily reset_at when a reset occurs.
-// For fixed mode: computes the next future reset time based on NOW(), timezone, and configured hour.
-// This correctly handles long-inactive accounts by jumping directly to the next valid reset point.
-const nextDailyResetAtExpr = `(
-	CASE WHEN COALESCE(extra->>'quota_daily_reset_mode', 'rolling') = 'fixed'
-	THEN to_char((
-		-- Compute today's reset point in the configured timezone, then pick next future one
-		CASE WHEN NOW() >= (
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_daily_reset_hour')::int, 0) || ' hours')::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		-- NOW() is at or past today's reset point → next reset is tomorrow
-		THEN (
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_daily_reset_hour')::int, 0) || ' hours')::interval
-			+ '1 day'::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		-- NOW() is before today's reset point → next reset is today
-		ELSE (
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_daily_reset_hour')::int, 0) || ' hours')::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		END
-	) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-	ELSE NULL END
-)`
+func quotaExtraString(extra map[string]any, key, fallback string) string {
+	raw, ok := extra[key]
+	if !ok || raw == nil {
+		return fallback
+	}
+	if s, ok := raw.(string); ok && s != "" {
+		return s
+	}
+	return fallback
+}
 
-// nextWeeklyResetAtExpr is a SQL expression to compute the next weekly reset_at when a reset occurs.
-// For fixed mode: computes the next future reset time based on NOW(), timezone, configured day and hour.
-// This correctly handles long-inactive accounts by jumping directly to the next valid reset point.
-const nextWeeklyResetAtExpr = `(
-	CASE WHEN COALESCE(extra->>'quota_weekly_reset_mode', 'rolling') = 'fixed'
-	THEN to_char((
-		-- Compute this week's reset point in the configured timezone
-		-- Step 1: get today's date at reset hour in configured tz
-		-- Step 2: compute days forward to target weekday
-		-- Step 3: if same day but past reset hour, advance 7 days
-		CASE
-		WHEN (
-			-- days_forward = (target_day - current_day + 7) % 7
-			(COALESCE((extra->>'quota_weekly_reset_day')::int, 1)
-			 - EXTRACT(DOW FROM NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))::int
-			 + 7) % 7
-		) = 0 AND NOW() >= (
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_weekly_reset_hour')::int, 0) || ' hours')::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		-- Same weekday and past reset hour → next week
-		THEN (
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_weekly_reset_hour')::int, 0) || ' hours')::interval
-			+ '7 days'::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		ELSE (
-			-- Advance to target weekday this week (or next if days_forward > 0)
-			date_trunc('day', NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))
-			+ (COALESCE((extra->>'quota_weekly_reset_hour')::int, 0) || ' hours')::interval
-			+ ((
-				(COALESCE((extra->>'quota_weekly_reset_day')::int, 1)
-				 - EXTRACT(DOW FROM NOW() AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC'))::int
-				 + 7) % 7
-			) || ' days')::interval
-		) AT TIME ZONE COALESCE(extra->>'quota_reset_timezone', 'UTC')
-		END
-	) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-	ELSE NULL END
-)`
+// quotaExtraTime 解析 extra 中的 RFC3339 时间字符串；缺失/NULL → 零值（PG 版
+// COALESCE(..., '1970-01-01')，任何零值窗口起点都必然判定为已过期，语义一致）。
+// 非法字符串返回错误（PG ::timestamptz cast 失败会 abort 整个 UPDATE）。
+func quotaExtraTime(extra map[string]any, key string) (time.Time, bool, error) {
+	raw, ok := extra[key]
+	if !ok || raw == nil {
+		return time.Time{}, false, nil
+	}
+	s, ok := raw.(string)
+	if !ok || s == "" {
+		return time.Time{}, false, nil
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("account extra %q is not a valid timestamp: %q", key, s)
+	}
+	return ts, true, nil
+}
+
+// quotaPeriodExpired 对应 dailyExpiredExpr/weeklyExpiredExpr：
+// fixed 模式比较预算好的 reset_at；rolling 模式比较 start+window。
+func quotaPeriodExpired(extra map[string]any, prefix string, window time.Duration, now time.Time) (bool, error) {
+	if quotaExtraString(extra, prefix+"_reset_mode", "rolling") == "fixed" {
+		resetAt, present, err := quotaExtraTime(extra, prefix+"_reset_at")
+		if err != nil {
+			return false, err
+		}
+		if !present {
+			return true, nil
+		}
+		return !now.Before(resetAt), nil
+	}
+	start, present, err := quotaExtraTime(extra, prefix+"_start")
+	if err != nil {
+		return false, err
+	}
+	if !present {
+		return true, nil
+	}
+	return !start.Add(window).After(now), nil
+}
+
+// nextDailyResetAt 对应 nextDailyResetAtExpr（fixed 模式）：
+// 配置时区下今天 hour 点的重置时刻，已过则推到明天（日历天，DST 安全）。
+func nextDailyResetAt(now time.Time, timezoneName string, hour int) (time.Time, error) {
+	loc, err := time.LoadLocation(timezoneName)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid quota_reset_timezone %q: %w", timezoneName, err)
+	}
+	localNow := now.In(loc)
+	base := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), hour, 0, 0, 0, loc)
+	if !now.Before(base) {
+		base = base.AddDate(0, 0, 1)
+	}
+	return base, nil
+}
+
+// nextWeeklyResetAt 对应 nextWeeklyResetAtExpr（fixed 模式）。
+// day 取值 0=周日（与 PG EXTRACT(DOW ...) 一致），hour 为重置小时。
+func nextWeeklyResetAt(now time.Time, timezoneName string, day, hour int) (time.Time, error) {
+	loc, err := time.LoadLocation(timezoneName)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid quota_reset_timezone %q: %w", timezoneName, err)
+	}
+	localNow := now.In(loc)
+	daysForward := (day - int(localNow.Weekday()) + 7) % 7
+	base := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), hour, 0, 0, 0, loc)
+	if daysForward == 0 && !now.Before(base) {
+		return base.AddDate(0, 0, 7), nil
+	}
+	return base.AddDate(0, 0, daysForward), nil
+}
+
+// applyAccountQuotaIncrement 在 extra 上原地累加配额用量（PG 版 jsonb_build_object
+// 链的 Go 等价物），返回新的总额用量与总额度上限（供超限判断）。
+// IncrementQuotaUsed 与 usage_billing_repo 的 incrementUsageBillingAccountQuota 共用本实现。
+func applyAccountQuotaIncrement(extra map[string]any, amount float64, now time.Time) (float64, float64, error) {
+	quotaUsed, err := quotaExtraNumber(extra, "quota_used")
+	if err != nil {
+		return 0, 0, err
+	}
+	quotaUsed += amount
+	extra["quota_used"] = quotaUsed
+	nowStr := now.UTC().Format(quotaUsageTimestampFormat)
+
+	periods := []struct {
+		prefix string
+		window time.Duration
+	}{
+		{"quota_daily", 24 * time.Hour},
+		{"quota_weekly", 7 * 24 * time.Hour},
+	}
+	for _, period := range periods {
+		limit, err := quotaExtraNumber(extra, period.prefix+"_limit")
+		if err != nil {
+			return 0, 0, err
+		}
+		if limit <= 0 {
+			continue
+		}
+		expired, err := quotaPeriodExpired(extra, period.prefix, period.window, now)
+		if err != nil {
+			return 0, 0, err
+		}
+		if expired {
+			extra[period.prefix+"_used"] = amount
+			extra[period.prefix+"_start"] = nowStr
+			// 固定模式重置时更新下次重置时间（rolling 模式保持原样）
+			if quotaExtraString(extra, period.prefix+"_reset_mode", "rolling") == "fixed" {
+				timezoneName := quotaExtraString(extra, "quota_reset_timezone", "UTC")
+				var next time.Time
+				if period.prefix == "quota_daily" {
+					hour, err := quotaExtraNumber(extra, "quota_daily_reset_hour")
+					if err != nil {
+						return 0, 0, err
+					}
+					next, err = nextDailyResetAt(now, timezoneName, int(hour))
+					if err != nil {
+						return 0, 0, err
+					}
+				} else {
+					day, err := quotaExtraNumber(extra, "quota_weekly_reset_day")
+					if err != nil {
+						return 0, 0, err
+					}
+					hour, err := quotaExtraNumber(extra, "quota_weekly_reset_hour")
+					if err != nil {
+						return 0, 0, err
+					}
+					// PG COALESCE 默认：day=1（周一）、hour=0
+					if _, ok := extra["quota_weekly_reset_day"]; !ok || extra["quota_weekly_reset_day"] == nil {
+						day = 1
+					}
+					next, err = nextWeeklyResetAt(now, timezoneName, int(day), int(hour))
+					if err != nil {
+						return 0, 0, err
+					}
+				}
+				extra[period.prefix+"_reset_at"] = next.UTC().Format(quotaResetTimestampFormat)
+			}
+			continue
+		}
+		used, err := quotaExtraNumber(extra, period.prefix+"_used")
+		if err != nil {
+			return 0, 0, err
+		}
+		extra[period.prefix+"_used"] = used + amount
+		// PG: COALESCE(extra->>'quota_daily_start', nowUTC)——缺失时补当前时间，存在则原样保留。
+		if _, present, err := quotaExtraTime(extra, period.prefix+"_start"); err != nil {
+			return 0, 0, err
+		} else if !present {
+			extra[period.prefix+"_start"] = nowStr
+		}
+	}
+
+	quotaLimit, err := quotaExtraNumber(extra, "quota_limit")
+	if err != nil {
+		return 0, 0, err
+	}
+	return quotaUsed, quotaLimit, nil
+}
 
 // IncrementQuotaUsed 原子递增账号的配额用量（总/日/周三个维度）
 // 日/周额度在周期过期时自动重置为 0 再递增。
 // 支持滚动窗口（rolling）和固定时间（fixed）两种重置模式。
+//
+// SQLite 移植说明：PG 版在单条 UPDATE 内用 interval/date_trunc/AT TIME ZONE 完成
+// 时区感知计算；SQLite 无 IANA 时区库，改为事务内读取 extra → Go 计算 → 写回
+// （MaxOpenConns=1 下事务独占连接，读写之间不会被插队，与单语句原子性等价）。
 func (r *accountRepository) IncrementQuotaUsed(ctx context.Context, id int64, amount float64) error {
-	rows, err := r.sql.QueryContext(ctx,
-		`UPDATE accounts SET extra = (
-			COALESCE(extra, '{}'::jsonb)
-			-- 总额度：始终递增
-			|| jsonb_build_object('quota_used', COALESCE((extra->>'quota_used')::numeric, 0) + $1)
-			-- 日额度：仅在 quota_daily_limit > 0 时处理
-			|| CASE WHEN COALESCE((extra->>'quota_daily_limit')::numeric, 0) > 0 THEN
-				jsonb_build_object(
-					'quota_daily_used',
-					CASE WHEN `+dailyExpiredExpr+`
-					THEN $1
-					ELSE COALESCE((extra->>'quota_daily_used')::numeric, 0) + $1 END,
-					'quota_daily_start',
-					CASE WHEN `+dailyExpiredExpr+`
-					THEN `+nowUTC+`
-					ELSE COALESCE(extra->>'quota_daily_start', `+nowUTC+`) END
-				)
-				-- 固定模式重置时更新下次重置时间
-				|| CASE WHEN `+dailyExpiredExpr+` AND `+nextDailyResetAtExpr+` IS NOT NULL
-				   THEN jsonb_build_object('quota_daily_reset_at', `+nextDailyResetAtExpr+`)
-				   ELSE '{}'::jsonb END
-			ELSE '{}'::jsonb END
-			-- 周额度：仅在 quota_weekly_limit > 0 时处理
-			|| CASE WHEN COALESCE((extra->>'quota_weekly_limit')::numeric, 0) > 0 THEN
-				jsonb_build_object(
-					'quota_weekly_used',
-					CASE WHEN `+weeklyExpiredExpr+`
-					THEN $1
-					ELSE COALESCE((extra->>'quota_weekly_used')::numeric, 0) + $1 END,
-					'quota_weekly_start',
-					CASE WHEN `+weeklyExpiredExpr+`
-					THEN `+nowUTC+`
-					ELSE COALESCE(extra->>'quota_weekly_start', `+nowUTC+`) END
-				)
-				-- 固定模式重置时更新下次重置时间
-				|| CASE WHEN `+weeklyExpiredExpr+` AND `+nextWeeklyResetAtExpr+` IS NOT NULL
-				   THEN jsonb_build_object('quota_weekly_reset_at', `+nextWeeklyResetAtExpr+`)
-				   ELSE '{}'::jsonb END
-			ELSE '{}'::jsonb END
-		), updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL
-		RETURNING
-			COALESCE((extra->>'quota_used')::numeric, 0),
-			COALESCE((extra->>'quota_limit')::numeric, 0)`,
-		amount, id)
+	contextTx := dbent.TxFromContext(ctx)
+	client := r.client
+	var tx *dbent.Tx
+	if contextTx != nil {
+		client = contextTx.Client()
+	} else {
+		var err error
+		tx, err = r.client.Tx(ctx)
+		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+			return err
+		}
+		if tx != nil {
+			defer func() { _ = tx.Rollback() }()
+			ctx = dbent.NewTxContext(ctx, tx)
+			client = tx.Client()
+		}
+	}
+
+	var extraRaw sql.NullString
+	err := scanSingleRow(ctx, client, `SELECT extra FROM accounts WHERE id = $1 AND deleted_at IS NULL`, []any{id}, &extraRaw)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// PG 版 UPDATE 命中 0 行时不报错，保持一致。
+			return nil
+		}
 		return err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var newUsed, limit float64
-	if rows.Next() {
-		if err := rows.Scan(&newUsed, &limit); err != nil {
+	extra := map[string]any{}
+	if extraRaw.Valid && strings.TrimSpace(extraRaw.String) != "" {
+		if err := json.Unmarshal([]byte(extraRaw.String), &extra); err != nil {
 			return err
 		}
 	}
-	if err := rows.Err(); err != nil {
+
+	now := time.Now()
+	newUsed, limit, err := applyAccountQuotaIncrement(extra, amount, now)
+	if err != nil {
 		return err
+	}
+	encoded, err := json.Marshal(extra)
+	if err != nil {
+		return err
+	}
+	if _, err := client.ExecContext(ctx,
+		`UPDATE accounts SET extra = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+		string(encoded), now, id); err != nil {
+		return err
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
 
 	// 任一维度配额刚超限时触发调度快照刷新
@@ -3767,12 +4074,16 @@ func (r *accountRepository) IncrementQuotaUsed(ctx context.Context, id int64, am
 // 保留固定重置模式的配置字段（quota_daily_reset_mode 等），仅清零用量和窗口起始时间
 func (r *accountRepository) ResetQuotaUsed(ctx context.Context, id int64) error {
 	_, err := r.sql.ExecContext(ctx,
-		`UPDATE accounts SET extra = (
-			COALESCE(extra, '{}'::jsonb)
-			|| '{"quota_used": 0, "quota_daily_used": 0, "quota_weekly_used": 0}'::jsonb
-		) - 'quota_daily_start' - 'quota_weekly_start' - 'quota_daily_reset_at' - 'quota_weekly_reset_at', updated_at = NOW()
+		`UPDATE accounts SET extra = json_remove(
+			json_set(COALESCE(extra, '{}'),
+				'$.quota_used', 0,
+				'$.quota_daily_used', 0,
+				'$.quota_weekly_used', 0),
+			'$.quota_daily_start', '$.quota_weekly_start',
+			'$.quota_daily_reset_at', '$.quota_weekly_reset_at'),
+			updated_at = $2
 		WHERE id = $1 AND deleted_at IS NULL`,
-		id)
+		id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -3788,8 +4099,8 @@ func (r *accountRepository) ResetQuotaUsed(ctx context.Context, id int64) error 
 // 若影响行数为 0，则返回 ErrAccountNotInFallback（账号存在但不在 fallback 状态）。
 func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID int64) error {
 	res, err := r.sql.ExecContext(ctx, `
-		UPDATE accounts SET proxy_id=proxy_fallback_origin_id, proxy_fallback_origin_id=NULL, updated_at=NOW()
-		WHERE id=$1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL`, accountID)
+		UPDATE accounts SET proxy_id=proxy_fallback_origin_id, proxy_fallback_origin_id=NULL, updated_at=$2
+		WHERE id=$1 AND proxy_fallback_origin_id IS NOT NULL AND deleted_at IS NULL`, accountID, time.Now())
 	if err != nil {
 		return err
 	}

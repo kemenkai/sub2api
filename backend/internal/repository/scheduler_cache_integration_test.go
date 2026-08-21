@@ -1,5 +1,3 @@
-//go:build integration
-
 package repository
 
 import (
@@ -12,10 +10,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 注：原文件基于真实 Redis（testRedis）编写，缓存实现切换为进程内内存后
+// 改为直接实例化 NewSchedulerCache(NewMemoryStore()) 测语义；
+// PTTL 内省断言改为内部租约状态断言。
+
 func TestSchedulerCacheSnapshotUsesSlimMetadataButKeepsFullAccount(t *testing.T) {
 	ctx := context.Background()
-	rdb := testRedis(t)
-	cache := NewSchedulerCache(rdb)
+	cache := NewSchedulerCache(NewMemoryStore())
 
 	bucket := service.SchedulerBucket{GroupID: 2, Platform: service.PlatformGemini, Mode: service.SchedulerModeSingle}
 	now := time.Now().UTC().Truncate(time.Second)
@@ -107,8 +108,7 @@ func TestSchedulerCacheSnapshotUsesSlimMetadataButKeepsFullAccount(t *testing.T)
 
 func TestSchedulerCacheRetireAndReopenFencesOldEpochIntegration(t *testing.T) {
 	ctx := context.Background()
-	rdb := testRedis(t)
-	cache := NewSchedulerCache(rdb)
+	cache := NewSchedulerCache(NewMemoryStore())
 	bucket := service.SchedulerBucket{GroupID: 77, Platform: service.PlatformAntigravity, Mode: service.SchedulerModeForced}
 	account := service.Account{ID: 7701, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth}
 
@@ -140,19 +140,22 @@ func TestSchedulerCacheRetireAndReopenFencesOldEpochIntegration(t *testing.T) {
 
 func TestSchedulerCacheGroupLifecycleLeaseOwnerAndTTLIntegration(t *testing.T) {
 	ctx := context.Background()
-	rdb := testRedis(t)
-	cache := NewSchedulerCache(rdb)
+	cache := NewSchedulerCache(NewMemoryStore())
 	const groupID int64 = 78
 	const ttl = 500 * time.Millisecond
 
 	first, acquired, err := cache.TryAcquireGroupLifecycleLease(ctx, groupID, ttl)
 	require.NoError(t, err)
 	require.True(t, acquired)
-	pttl, err := rdb.PTTL(ctx, schedulerGroupLifecycleLockKey(groupID)).Result()
-	require.NoError(t, err)
-	require.Positive(t, pttl)
-	require.LessOrEqual(t, pttl, ttl)
 
+	// 租约带有过期时刻（等价原 PTTL 断言）
+	raw, ok := cache.(*schedulerCache)
+	require.True(t, ok)
+	expiry := raw.lifecycleLeases[groupID].expiresAt
+	require.True(t, expiry.After(time.Now()))
+	require.LessOrEqual(t, expiry, time.Now().Add(ttl))
+
+	// 真实等待租约过期后，继任者可以获取
 	var second service.SchedulerGroupLifecycleLease
 	require.Eventually(t, func() bool {
 		var acquireErr error
@@ -173,4 +176,49 @@ func TestSchedulerCacheGroupLifecycleLeaseOwnerAndTTLIntegration(t *testing.T) {
 	require.True(t, acquired)
 	require.True(t, third.ValidFor(groupID))
 	require.NoError(t, cache.ReleaseGroupLifecycleLease(ctx, third))
+}
+
+func TestSchedulerCacheOutboxWatermarkRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	cache := NewSchedulerCache(NewMemoryStore())
+
+	// 未设置时读 0
+	wm, err := cache.GetOutboxWatermark(ctx)
+	require.NoError(t, err)
+	require.Zero(t, wm)
+
+	require.NoError(t, cache.SetOutboxWatermark(ctx, 12345))
+	wm, err = cache.GetOutboxWatermark(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(12345), wm)
+}
+
+func TestSchedulerCacheTryLockBucket(t *testing.T) {
+	ctx := context.Background()
+	cache := NewSchedulerCache(NewMemoryStore())
+	bucket := service.SchedulerBucket{GroupID: 88, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+
+	locked, err := cache.TryLockBucket(ctx, bucket, time.Minute)
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	// 持锁期间重复获取失败（SET NX 语义）
+	locked, err = cache.TryLockBucket(ctx, bucket, time.Minute)
+	require.NoError(t, err)
+	require.False(t, locked)
+
+	require.NoError(t, cache.UnlockBucket(ctx, bucket))
+	locked, err = cache.TryLockBucket(ctx, bucket, time.Minute)
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	// 锁过期后可重新获取
+	raw, ok := cache.(*schedulerCache)
+	require.True(t, ok)
+	fakeNow := time.Now()
+	raw.nowFn = func() time.Time { return fakeNow }
+	fakeNow = fakeNow.Add(2 * time.Minute)
+	locked, err = cache.TryLockBucket(ctx, bucket, time.Minute)
+	require.NoError(t, err)
+	require.True(t, locked)
 }

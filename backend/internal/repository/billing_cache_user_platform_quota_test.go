@@ -7,21 +7,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
-
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-func newMiniRedisCache(t *testing.T) (*billingCache, *miniredis.Miniredis) {
+func newMemoryBillingCache(t *testing.T) service.BillingCache {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	return &billingCache{rdb: rdb}, mr
+	return NewBillingCache(NewMemoryStore())
 }
 
 func TestUserPlatformQuotaCache_GetMissReturnsNotFound(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	entry, ok, err := c.GetUserPlatformQuotaCache(context.Background(), 1, "anthropic")
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +27,7 @@ func TestUserPlatformQuotaCache_GetMissReturnsNotFound(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_SetThenGet(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	ctx := context.Background()
 	dailyLimit := 20.0
 	ts := time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC)
@@ -67,7 +62,7 @@ func TestUserPlatformQuotaCache_SetThenGet(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_NilLimitSetThenGet(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	ctx := context.Background()
 	in := &service.UserPlatformQuotaCacheEntry{
 		DailyUsageUSD: 1.0,
@@ -87,7 +82,7 @@ func TestUserPlatformQuotaCache_NilLimitSetThenGet(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_IncrMissIsNoop(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	if err := c.IncrUserPlatformQuotaUsageCache(context.Background(), 1, "openai", 0.5, time.Minute, false); err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +93,9 @@ func TestUserPlatformQuotaCache_IncrMissIsNoop(t *testing.T) {
 }
 
 func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	ctx := context.Background()
-	// SchemaVersion 必须显式设为 V1,否则 Lua 脚本会因 schema 不匹配而 return 0,跳过累加。
+	// SchemaVersion 必须显式设为 V1，否则守卫会因 schema 不匹配而跳过累加。
 	_ = c.SetUserPlatformQuotaCache(ctx, 1, "openai", &service.UserPlatformQuotaCacheEntry{
 		Version:       1,
 		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
@@ -120,8 +115,102 @@ func TestUserPlatformQuotaCache_IncrHitAccumulates(t *testing.T) {
 	}
 }
 
+func TestUserPlatformQuotaCache_IncrSkipsLegacySchemaAndDoesNotMarkDirty(t *testing.T) {
+	c := newMemoryBillingCache(t)
+	ctx := context.Background()
+	// 旧版 entry（缺 schema_version，解析为 0）不参与累加，也不得进入脏集。
+	_ = c.SetUserPlatformQuotaCache(ctx, 2, "openai", &service.UserPlatformQuotaCacheEntry{
+		Version:      1,
+		DailyUsageUSD: 5,
+	}, time.Minute)
+	if err := c.IncrUserPlatformQuotaUsageCache(ctx, 2, "openai", 0.5, time.Minute, true); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, _ := c.GetUserPlatformQuotaCache(ctx, 2, "openai")
+	if !ok || got.DailyUsageUSD != 5 || got.Version != 1 {
+		t.Errorf("legacy entry must stay untouched, got %+v ok=%v", got, ok)
+	}
+	dirty, err := c.PopDirtyUserPlatformQuotaKeys(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 0 {
+		t.Errorf("legacy entry must not be marked dirty, got %v", dirty)
+	}
+}
+
+func TestUserPlatformQuotaCache_DirtySetPopAndReadd(t *testing.T) {
+	c := newMemoryBillingCache(t)
+	ctx := context.Background()
+	_ = c.SetUserPlatformQuotaCache(ctx, 3, "openai", &service.UserPlatformQuotaCacheEntry{
+		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+	}, time.Minute)
+	if err := c.IncrUserPlatformQuotaUsageCache(ctx, 3, "openai", 1, time.Minute, true); err != nil {
+		t.Fatal(err)
+	}
+
+	dirty, err := c.PopDirtyUserPlatformQuotaKeys(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 1 || dirty[0].UserID != 3 || dirty[0].Platform != "openai" {
+		t.Fatalf("dirty pop = %v", dirty)
+	}
+	// 弹出后脏集为空
+	dirty, err = c.PopDirtyUserPlatformQuotaKeys(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 0 {
+		t.Errorf("expected empty dirty set after pop, got %v", dirty)
+	}
+
+	// flush 失败回填后可再次弹出
+	if err := c.ReaddDirtyUserPlatformQuotaKeys(ctx, []service.UserPlatformQuotaKey{{UserID: 3, Platform: "openai"}}); err != nil {
+		t.Fatal(err)
+	}
+	dirty, err = c.PopDirtyUserPlatformQuotaKeys(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 1 || dirty[0].UserID != 3 {
+		t.Fatalf("readd pop = %v", dirty)
+	}
+
+	// 空切片回填是 no-op
+	if err := c.ReaddDirtyUserPlatformQuotaKeys(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUserPlatformQuotaCache_BatchGet(t *testing.T) {
+	c := newMemoryBillingCache(t)
+	ctx := context.Background()
+	_ = c.SetUserPlatformQuotaCache(ctx, 4, "openai", &service.UserPlatformQuotaCacheEntry{
+		DailyUsageUSD: 2,
+		SchemaVersion: service.UserPlatformQuotaCacheSchemaV1,
+	}, time.Minute)
+
+	got, err := c.BatchGetUserPlatformQuotaCache(ctx, []service.UserPlatformQuotaKey{
+		{UserID: 4, Platform: "openai"},
+		{UserID: 4, Platform: "gemini"}, // MISS
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0] == nil || got[0].DailyUsageUSD != 2 {
+		t.Errorf("got[0] = %+v", got[0])
+	}
+	if got[1] != nil {
+		t.Errorf("got[1] should be nil for miss, got %+v", got[1])
+	}
+}
+
 func TestUserPlatformQuotaCache_Delete(t *testing.T) {
-	c, _ := newMiniRedisCache(t)
+	c := newMemoryBillingCache(t)
 	ctx := context.Background()
 	_ = c.SetUserPlatformQuotaCache(ctx, 1, "openai", &service.UserPlatformQuotaCacheEntry{Version: 1}, time.Minute)
 	if err := c.DeleteUserPlatformQuotaCache(ctx, 1, "openai"); err != nil {

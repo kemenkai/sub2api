@@ -11,10 +11,12 @@ import (
 )
 
 const (
-	HeaderName       = "Server-Timing"
-	AdminUIHeader    = "X-Admin-UI-Request"
-	UserUIHeader     = "X-User-UI-Request"
-	MetricDatabase   = "db"
+	HeaderName     = "Server-Timing"
+	AdminUIHeader  = "X-Admin-UI-Request"
+	UserUIHeader   = "X-User-UI-Request"
+	MetricDatabase = "db"
+	// MetricRedis 保留给尚未清理的 repository/server_timing_redis.go（redis hook）
+	// 编译引用；无 Redis 部署下 Server-Timing 头不再输出 redis 段。
 	MetricRedis      = "redis"
 	dependencyPrefix = "dep_"
 
@@ -225,12 +227,10 @@ func (c *Collector) HeaderValue(endedAt time.Time, cacheStatus string) string {
 	}
 
 	database := metrics[MetricDatabase]
-	redisMetric := metrics[MetricRedis]
 	parts := []string{
 		"total;dur=" + formatDuration(total),
 		"app;dur=" + formatDuration(app),
 		fmt.Sprintf("db;dur=%s;desc=\"queries=%d\"", formatDuration(unionDuration(database.intervals, c.startedAt, endedAt)), database.count),
-		fmt.Sprintf("redis;dur=%s;desc=\"commands=%d\"", formatDuration(unionDuration(redisMetric.intervals, c.startedAt, endedAt)), redisMetric.count),
 		"cache;desc=\"" + cacheStatus + "\"",
 		fmt.Sprintf("deps;dur=%s;desc=\"calls=%d\"", formatDuration(unionDuration(dependencyIntervals, c.startedAt, endedAt)), dependencyCount),
 	}

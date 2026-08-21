@@ -43,7 +43,7 @@ func TestUpdateOllamaCloudUsageSnapshotRowsAffectedZeroIsIdentityConflict(t *tes
 	expectOllamaCloudUsageGroupLock(mock, ollamaCloudUsageRepositoryAccount(), true,
 		`"cipher:wos-session=secret"`, `true`, `null`)
 	mock.ExpectExec(`(?s)`+regexp.QuoteMeta("UPDATE accounts")).
-		WithArgs(sqlmock.AnyArg(), "key", sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), "key", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectRollback()
 	repo := newAccountRepositoryWithSQL(client, nil, nil)
@@ -70,7 +70,7 @@ func expectOllamaCloudUsageGroupLock(
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
 	}
-	mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
+	mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("ORDER BY id")).
 		WithArgs(apiKey, account.ID, account.Platform, account.Type, string(credentials), proxyID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "anchor_matches", "session", "auto_refresh", "snapshot"}).
 			AddRow(account.ID, anchorMatches, sessionJSON, autoJSON, snapshotJSON))
@@ -79,7 +79,7 @@ func expectOllamaCloudUsageGroupLock(
 func TestOllamaCloudUsageManagedWriteRejectsChangedProxyIdentity(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
 	mock.ExpectBegin()
-	mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT protocol, host, port") + `.*` + regexp.QuoteMeta("FOR SHARE")).
+	mock.ExpectQuery(`(?s)` + regexp.QuoteMeta("SELECT protocol, host, port")).
 		WithArgs(int64(9)).
 		WillReturnRows(sqlmock.NewRows([]string{"protocol", "host", "port", "username", "password", "status"}).
 			AddRow("http", "new.example", 3128, "user", "pass", service.StatusActive))
@@ -118,7 +118,7 @@ func TestSaveAndDeleteOllamaCloudUsageSessionKeepCiphertextOutOfSQL(t *testing.T
 	mock.ExpectBegin()
 	expectOllamaCloudUsageGroupLock(mock, account, true, `"cipher:wos-session=secret"`, `true`, `null`)
 	mock.ExpectExec(`(?s)UPDATE accounts.*ollama_cloud_usage_session.*ollama_cloud_usage_auto_refresh.*ollama_cloud_usage_snapshot`).
-		WithArgs(`{"ollama_cloud_usage_auto_refresh":true,"ollama_cloud_usage_session":"cipher:wos-session=browser-cookie-secret"}`, "key", sqlmock.AnyArg()).
+		WithArgs(`{"ollama_cloud_usage_auto_refresh":true,"ollama_cloud_usage_session":"cipher:wos-session=browser-cookie-secret"}`, "key", sqlmock.AnyArg(), int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	require.NoError(t, repo.SaveOllamaCloudUsageSession(context.Background(), account, replacement, true))
@@ -127,7 +127,7 @@ func TestSaveAndDeleteOllamaCloudUsageSessionKeepCiphertextOutOfSQL(t *testing.T
 	mock.ExpectBegin()
 	expectOllamaCloudUsageGroupLock(mock, account, true, `"cipher:wos-session=browser-cookie-secret"`, `true`, `null`)
 	mock.ExpectExec(`(?s)UPDATE accounts.*ollama_cloud_usage_session.*ollama_cloud_usage_auto_refresh.*ollama_cloud_usage_snapshot`).
-		WithArgs(`{}`, "key", sqlmock.AnyArg()).
+		WithArgs(`{}`, "key", sqlmock.AnyArg(), int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	require.NoError(t, repo.DeleteOllamaCloudUsageSession(context.Background(), account))
@@ -148,8 +148,7 @@ func TestOllamaCloudBaseURLSQLRegexMatchesServiceSemantics(t *testing.T) {
 		"https://ollama.com.evil.test/v1",
 	} {
 		t.Run(baseURL, func(t *testing.T) {
-			matched, err := regexp.MatchString(ollamaCloudBaseURLRegexSQL, baseURL)
-			require.NoError(t, err)
+			matched := ollamaCloudBaseURLCandidateMatch(baseURL)
 			account := ollamaCloudUsageRepositoryAccount()
 			account.Credentials["base_url"] = baseURL
 			require.Equal(t, service.IsOllamaCloudUsageAccount(account), matched)
@@ -163,76 +162,71 @@ func TestListOllamaCloudUsageGroupAccountsUsesOneStrictBatchQuery(t *testing.T) 
 	t.Cleanup(func() { _ = db.Close() })
 	var capturedSQL string
 	mock.ExpectQuery("SELECT id").
-		WithArgs(sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	repo := newAccountRepositoryWithSQL(nil, captureQuerySQL{db: db, captured: &capturedSQL}, nil)
 	first := ollamaCloudUsageRepositoryAccount()
 	second := ollamaCloudUsageRepositoryAccount()
 	second.ID = 18
 	second.Platform = service.PlatformAnthropic
-	second.Credentials = map[string]any{"api_key": "key", "base_url": "https://www.ollama.com:443/v1"}
+	second.Credentials = map[string]any{"api_key": "key2", "base_url": "https://www.ollama.com:443/v1"}
 
 	accounts, err := repo.ListOllamaCloudUsageGroupAccounts(context.Background(), []*service.Account{first, second})
 
 	require.NoError(t, err)
 	require.Empty(t, accounts)
 	query := normalizeSQLWhitespace(capturedSQL)
-	require.Contains(t, query, "credentials ->> 'api_key' = ANY($1)")
+	require.Contains(t, query, "credentials ->> 'api_key' IN ($1, $2)")
 	require.Contains(t, query, "platform IN ('openai', 'anthropic')")
-	require.Contains(t, query, "jsonb_typeof(credentials -> 'api_key') = 'string'")
+	require.Contains(t, query, "json_type(credentials, '$.api_key') = 'text'")
 	require.Contains(t, query, ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'"))
 	require.NotContains(t, query, "~*")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestListDueOllamaCloudUsageAccountsFiltersOrdersAndLimits(t *testing.T) {
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
 	now := time.Date(2026, time.July, 22, 12, 0, 0, 0, time.UTC)
 	debounce := time.Minute
 	maxWait := time.Hour
-	var capturedSQL string
-	mock.ExpectQuery("WITH eligible AS").
-		WithArgs(now.UTC(), debounce.Seconds(), maxWait.Seconds(), 20, service.OllamaCloudUsageMinFetchInterval.Seconds()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "group_last_used_at"}))
-	repo := newAccountRepositoryWithSQL(nil, captureQuerySQL{db: db, captured: &capturedSQL}, nil)
+	var captured []string
+	matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+		captured = append(captured, actualSQL)
+		return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+	})
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// SQLite 版：一次分组活动聚合查询 + 一次候选查询，判定与排序在 Go 侧完成。
+	mock.ExpectQuery("SELECT credentials ->> 'api_key', MAX").
+		WillReturnRows(sqlmock.NewRows([]string{"api_key", "group_last_used_at"}))
+	mock.ExpectQuery("SELECT id, credentials ->> 'api_key'").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "api_key", "snapshot"}))
+	repo := newAccountRepositoryWithSQL(nil, db, nil)
 
 	accounts, err := repo.ListDueOllamaCloudUsageAccounts(context.Background(), now, debounce, maxWait, 20)
 
 	require.NoError(t, err)
 	require.Empty(t, accounts)
-	normalized := normalizeSQLWhitespace(capturedSQL)
+	require.Len(t, captured, 2)
+	activitySQL := normalizeSQLWhitespace(captured[0])
+	candidateSQL := normalizeSQLWhitespace(captured[1])
+	require.Contains(t, activitySQL, "MAX(last_used_at)")
+	require.Contains(t, activitySQL, "GROUP BY credentials ->> 'api_key'")
+	require.Contains(t, activitySQL, "deleted_at IS NULL")
 	for _, clause := range []string{
 		"deleted_at IS NULL",
 		"status = 'active'",
 		"platform IN ('openai', 'anthropic')",
 		"type = 'apikey'",
 		ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'"),
-		"jsonb_typeof(extra -> 'ollama_cloud_usage_session') = 'string'",
-		`extra @> '{"ollama_cloud_usage_auto_refresh": true}'::jsonb`,
-		"MAX(last_used_at) AS group_last_used_at",
-		"PARTITION BY api_key",
-		"WHERE group_rank = 1",
-		"LIMIT $4",
-		"make_interval(secs => $2::double precision)",
-		"make_interval(secs => $3::double precision)",
-		// Minimum interval floor between successful fetches.
-		"make_interval(secs => $5::double precision)",
-		// jsonpath .datetime() only accepts the ISO-8601 "Z" designator from
-		// PostgreSQL 17 on, and this service writes UTC timestamps. Without this
-		// rewrite every parsed_* column is NULL on 14-16 and the due filter
-		// collapses into its fail-open branch.
-		`regexp_replace( regexp_replace( fetched_at, '(\.[0-9]{6})[0-9]+(Z|[+-][0-9]{2}:[0-9]{2})$', '\1\2' ), 'Z$', '+00:00' )`,
-		"group_last_used_at > parsed_fetched_at::timestamptz",
-		"group_last_used_at > parsed_last_attempt_at::timestamptz",
-		"$1 >= activity_due_at",
-		"COALESCE(parsed_next_refresh_at::timestamptz, '-infinity'::timestamptz)",
-		"ORDER BY due_class, due_at NULLS FIRST, id",
+		"json_type(extra, '$.ollama_cloud_usage_session') = 'text'",
+		"json_type(extra, '$.ollama_cloud_usage_auto_refresh') = 'true'",
+		"extra -> 'ollama_cloud_usage_snapshot'",
+		"ORDER BY id",
 	} {
-		require.Contains(t, normalized, clause)
+		require.Contains(t, candidateSQL, clause)
 	}
-	require.NotContains(t, normalized, "~*")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -248,20 +242,20 @@ func TestBulkUpdateOllamaIdentityCleanupIsValueConditional(t *testing.T) {
 	require.NotEmpty(t, exec.execQueries)
 	query := normalizeSQLWhitespace(exec.execQueries[0])
 	require.Contains(t, query, "NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'"))
-	require.Contains(t, query, ollamaCloudBaseURLMatchesSQL("$1::jsonb ->> 'base_url'"))
+	require.Contains(t, query, ollamaCloudBaseURLMatchesSQL("$2 ->> 'base_url'"))
 	require.NotContains(t, query, "~*")
 	require.Contains(t, query, "platform IN ('openai', 'anthropic') AND type = 'apikey'")
-	require.Contains(t, query, "- 'ollama_cloud_usage_session' - 'ollama_cloud_usage_auto_refresh' - 'ollama_cloud_usage_snapshot'")
-	payload, ok := exec.execArgs[0][0].([]byte)
+	require.Contains(t, query, "'$.ollama_cloud_usage_session', '$.ollama_cloud_usage_auto_refresh', '$.ollama_cloud_usage_snapshot'")
+	payload, ok := exec.execArgs[0][0].(string)
 	require.True(t, ok)
-	require.NotContains(t, string(payload), service.OllamaCloudUsageSnapshotExtraKey)
+	require.NotContains(t, payload, service.OllamaCloudUsageSnapshotExtraKey)
 }
 
 func TestUpdateCredentialsIdentityChangeClearsAllOllamaManagedExtra(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
 	mock.ExpectBegin()
-	mock.ExpectExec(`(?s)UPDATE accounts.*credentials -> 'api_key' IS DISTINCT FROM.*ollama_cloud_usage_session.*ollama_cloud_usage_auto_refresh.*ollama_cloud_usage_snapshot`).
-		WithArgs(`{"api_key":"new-key","base_url":"https://ollama.com"}`, int64(17)).
+	mock.ExpectExec(`(?s)UPDATE accounts.*credentials -> 'api_key' IS NOT.*ollama_cloud_usage_session.*ollama_cloud_usage_auto_refresh.*ollama_cloud_usage_snapshot`).
+		WithArgs(`{"api_key":"new-key","base_url":"https://ollama.com"}`, int64(17), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(17), nil, nil, sqlmock.AnyArg()).
@@ -283,7 +277,7 @@ func TestDisableOllamaCloudUsageAutoRefreshUsesGroupIdentityCAS(t *testing.T) {
 	mock.ExpectBegin()
 	expectOllamaCloudUsageGroupLock(mock, account, true, `"cipher:wos-session=secret"`, `true`, `null`)
 	mock.ExpectExec(`(?s)UPDATE accounts.*ollama_cloud_usage_auto_refresh`).
-		WithArgs(`{"ollama_cloud_usage_auto_refresh":false,"ollama_cloud_usage_session":"cipher:wos-session=secret"}`, "key", sqlmock.AnyArg()).
+		WithArgs(`{"ollama_cloud_usage_auto_refresh":false,"ollama_cloud_usage_session":"cipher:wos-session=secret"}`, "key", sqlmock.AnyArg(), int64(17)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	repo := newAccountRepositoryWithSQL(client, nil, nil)
@@ -299,8 +293,8 @@ func TestDisableOllamaCloudUsageAutoRefreshUsesGroupIdentityCAS(t *testing.T) {
 func TestUpdateCredentialsCleanupBranchRequiresChangedCredentials(t *testing.T) {
 	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
 	mock.ExpectBegin()
-	mock.ExpectExec(`(?s)UPDATE accounts.*CASE.*AND credentials IS DISTINCT FROM \$1::jsonb\s+AND \(\s+credentials -> 'api_key' IS DISTINCT FROM`).
-		WithArgs(`{"api_key":"same-key","base_url":"https://relay.example.com/v1"}`, int64(17)).
+	mock.ExpectExec(`(?s)UPDATE accounts.*CASE.*AND credentials IS NOT \$1\s+AND \(\s+credentials -> 'api_key' IS NOT`).
+		WithArgs(`{"api_key":"same-key","base_url":"https://relay.example.com/v1"}`, int64(17), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(17), nil, nil, sqlmock.AnyArg()).

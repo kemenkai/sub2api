@@ -7,17 +7,16 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const dashboardStatsCacheKey = "dashboard:stats:v1"
 
 type dashboardCache struct {
-	rdb       *redis.Client
+	store     *memoryStore
 	keyPrefix string
 }
 
-func NewDashboardCache(rdb *redis.Client, cfg *config.Config) service.DashboardStatsCache {
+func NewDashboardCache(store *memoryStore, cfg *config.Config) service.DashboardStatsCache {
 	prefix := "sub2api:"
 	if cfg != nil {
 		prefix = strings.TrimSpace(cfg.Dashboard.KeyPrefix)
@@ -26,24 +25,22 @@ func NewDashboardCache(rdb *redis.Client, cfg *config.Config) service.DashboardS
 		prefix += ":"
 	}
 	return &dashboardCache{
-		rdb:       rdb,
+		store:     store,
 		keyPrefix: prefix,
 	}
 }
 
 func (c *dashboardCache) GetDashboardStats(ctx context.Context) (string, error) {
-	val, err := c.rdb.Get(ctx, c.buildKey()).Result()
-	if err != nil {
-		if err == redis.Nil {
-			return "", service.ErrDashboardStatsCacheMiss
-		}
-		return "", err
+	val, found := c.store.Get(c.buildKey())
+	if !found {
+		return "", service.ErrDashboardStatsCacheMiss
 	}
 	return val, nil
 }
 
 func (c *dashboardCache) SetDashboardStats(ctx context.Context, data string, ttl time.Duration) error {
-	return c.rdb.Set(ctx, c.buildKey(), data, ttl).Err()
+	c.store.Set(c.buildKey(), data, ttl)
+	return nil
 }
 
 func (c *dashboardCache) buildKey() string {
@@ -54,5 +51,6 @@ func (c *dashboardCache) buildKey() string {
 }
 
 func (c *dashboardCache) DeleteDashboardStats(ctx context.Context) error {
-	return c.rdb.Del(ctx, c.buildKey()).Err()
+	c.store.Delete(c.buildKey())
+	return nil
 }

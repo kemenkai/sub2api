@@ -7,30 +7,26 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
+// newSchedulerCacheUnit 创建内存实现的调度缓存（替代原 miniredis 版本）。
 func newSchedulerCacheUnit(t *testing.T) *schedulerCache {
-	cache, _ := newSchedulerCacheUnitWithRedis(t)
-	return cache
+	t.Helper()
+	return newSchedulerCache()
 }
 
-func newSchedulerCacheUnitWithRedis(t *testing.T) (*schedulerCache, *miniredis.Miniredis) {
+// bucketState 是测试辅助：读取分桶内部状态（同包内直接访问）。
+func schedulerTestBucketState(t *testing.T, cache *schedulerCache, bucket service.SchedulerBucket) *schedulerBucketState {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	cache, ok := newSchedulerCacheWithChunkSizes(rdb, defaultSchedulerSnapshotMGetChunkSize, defaultSchedulerSnapshotWriteChunkSize).(*schedulerCache)
-	require.True(t, ok)
-	return cache, mr
+	b, ok := cache.buckets[bucket.String()]
+	require.True(t, ok, "bucket state should exist for %s", bucket.String())
+	return b
 }
 
 func TestSchedulerCacheWriteAccountIDsSkipsUnencodableTimes(t *testing.T) {
@@ -86,7 +82,7 @@ func TestSchedulerCacheUpdateLastUsedClearsUnencodablePayload(t *testing.T) {
 
 func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testing.T) {
 	ctx := context.Background()
-	cache, _ := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
 	invalidTime := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	validOne := service.Account{
 		ID:          701,
@@ -112,10 +108,8 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 	require.NoError(t, err)
 	wantMeta, err := json.Marshal(buildSchedulerMetadataAccount(validOne))
 	require.NoError(t, err)
-	fullBefore, err := cache.rdb.Get(ctx, schedulerAccountKey("701")).Bytes()
-	require.NoError(t, err)
-	metaBefore, err := cache.rdb.Get(ctx, schedulerAccountMetaKey("701")).Bytes()
-	require.NoError(t, err)
+	fullBefore := append([]byte(nil), cache.accounts[701].full...)
+	metaBefore := append([]byte(nil), cache.accounts[701].meta...)
 	require.Equal(t, wantFull, fullBefore)
 	require.Equal(t, wantMeta, metaBefore)
 
@@ -124,19 +118,12 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, forced, forcedToken, accountIDs))
 
-	fullAfter, err := cache.rdb.Get(ctx, schedulerAccountKey("701")).Bytes()
-	require.NoError(t, err)
-	metaAfter, err := cache.rdb.Get(ctx, schedulerAccountMetaKey("701")).Bytes()
-	require.NoError(t, err)
-	require.Equal(t, fullBefore, fullAfter, "ID-only 路径不得重写完整账号键")
-	require.Equal(t, metaBefore, metaAfter, "ID-only 路径不得重写调度元数据键")
+	require.Equal(t, fullBefore, cache.accounts[701].full, "ID-only 路径不得重写完整账号键")
+	require.Equal(t, metaBefore, cache.accounts[701].meta, "ID-only 路径不得重写调度元数据键")
 
 	for _, bucket := range []service.SchedulerBucket{single, forced} {
-		version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
-		require.NoError(t, err)
-		members, err := cache.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, version), 0, -1).Result()
-		require.NoError(t, err)
-		require.Equal(t, []string{"702", "701"}, members, bucket.String())
+		b := schedulerTestBucketState(t, cache, bucket)
+		require.Equal(t, []int64{702, 701}, b.snapshots[b.activeVersion], bucket.String())
 	}
 	missing, err := cache.GetAccount(ctx, invalid.ID)
 	require.NoError(t, err)
@@ -145,7 +132,7 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 
 func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	ctx := context.Background()
-	cache, _ := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
 	invalidTime := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	validOne := service.Account{
 		ID:          721,
@@ -165,10 +152,8 @@ func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, normal, normalToken, accounts))
 
-	fullBefore, err := cache.rdb.Get(ctx, schedulerAccountKey("721")).Bytes()
-	require.NoError(t, err)
-	metaBefore, err := cache.rdb.Get(ctx, schedulerAccountMetaKey("721")).Bytes()
-	require.NoError(t, err)
+	fullBefore := append([]byte(nil), cache.accounts[721].full...)
+	metaBefore := append([]byte(nil), cache.accounts[721].meta...)
 
 	idOnly := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
 	idOnlyToken, err := cache.CaptureBucketWriteToken(ctx, idOnly)
@@ -177,19 +162,12 @@ func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{721, 722, 721}, accountIDs)
 
-	fullAfter, err := cache.rdb.Get(ctx, schedulerAccountKey("721")).Bytes()
-	require.NoError(t, err)
-	metaAfter, err := cache.rdb.Get(ctx, schedulerAccountMetaKey("721")).Bytes()
-	require.NoError(t, err)
-	require.Equal(t, fullBefore, fullAfter, "普通快照和 ID 发布必须写入相同完整账号 payload")
-	require.Equal(t, metaBefore, metaAfter, "普通快照和 ID 发布必须写入相同元数据 payload")
+	require.Equal(t, fullBefore, cache.accounts[721].full, "普通快照和 ID 发布必须写入相同完整账号 payload")
+	require.Equal(t, metaBefore, cache.accounts[721].meta, "普通快照和 ID 发布必须写入相同元数据 payload")
 
 	for _, bucket := range []service.SchedulerBucket{normal, idOnly} {
-		version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
-		require.NoError(t, err)
-		members, err := cache.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, version), 0, -1).Result()
-		require.NoError(t, err)
-		require.Equal(t, []string{"722", "721"}, members, bucket.String())
+		b := schedulerTestBucketState(t, cache, bucket)
+		require.Equal(t, []int64{722, 721}, b.snapshots[b.activeVersion], bucket.String())
 	}
 }
 
@@ -212,9 +190,8 @@ func TestSchedulerCacheSnapshotAccountIDReuseKeepsEmptySnapshotSemantics(t *test
 	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, forced, forcedToken, accountIDs))
 
 	for _, bucket := range []service.SchedulerBucket{single, forced} {
-		ready, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerReadyPrefix, bucket)).Result()
-		require.NoError(t, err)
-		require.Equal(t, "1", ready)
+		b := schedulerTestBucketState(t, cache, bucket)
+		require.True(t, b.ready, bucket.String())
 		snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
 		require.NoError(t, err)
 		require.False(t, hit, bucket.String())
@@ -229,8 +206,9 @@ func TestSchedulerCacheSetSnapshotByAccountIDsKeepsFencing(t *testing.T) {
 
 	err := cache.SetSnapshotByAccountIDs(ctx, bucket, service.SchedulerBucketWriteToken{}, []int64{901})
 	require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
-	_, err = cache.rdb.Get(ctx, schedulerBucketKey(schedulerVersionPrefix, bucket)).Result()
-	require.ErrorIs(t, err, redis.Nil)
+	if b, ok := cache.buckets[bucket.String()]; ok {
+		require.Zero(t, b.versionCounter, "fenced write must not allocate a snapshot version")
+	}
 
 	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
 	require.NoError(t, err)
@@ -583,7 +561,10 @@ func TestBuildSchedulerMetadataAccount_KeepsSparkShadowRoutingIdentity(t *testin
 
 func TestSchedulerCacheBucketRetirementFencesWritersAndReopen(t *testing.T) {
 	ctx := context.Background()
-	cache, mr := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
+	fakeNow := time.Now()
+	cache.nowFn = func() time.Time { return fakeNow }
+
 	bucket := service.SchedulerBucket{GroupID: 41, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
 	otherBucket := service.SchedulerBucket{GroupID: 42, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
 	account := service.Account{ID: 4101, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
@@ -596,39 +577,35 @@ func TestSchedulerCacheBucketRetirementFencesWritersAndReopen(t *testing.T) {
 	// A token is bound to the full bucket identity, not just an epoch number.
 	err = cache.SetSnapshot(ctx, otherBucket, token, []service.Account{account})
 	require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
-	_, err = cache.rdb.Get(ctx, schedulerBucketKey(schedulerVersionPrefix, otherBucket)).Result()
-	require.ErrorIs(t, err, redis.Nil)
+	if b, ok := cache.buckets[otherBucket.String()]; ok {
+		require.Zero(t, b.versionCounter)
+	}
 	otherAccount := service.Account{ID: 4201, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
 	otherToken, err := cache.CaptureBucketWriteToken(ctx, otherBucket)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, otherBucket, otherToken, []service.Account{otherAccount}))
 	otherEpoch := otherToken.Epoch
 
-	activeVersion, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
-	require.NoError(t, err)
+	activeVersion := schedulerTestBucketState(t, cache, bucket).activeVersion
 	require.NoError(t, cache.RetireBucket(ctx, bucket))
-	retiredEpoch, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerEpochPrefix, bucket)).Int64()
-	require.NoError(t, err)
+	retiredEpoch := schedulerTestBucketState(t, cache, bucket).epoch
 	require.Greater(t, retiredEpoch, token.Epoch)
 
 	// Retirement is idempotent and does not advance the epoch again.
 	require.NoError(t, cache.RetireBucket(ctx, bucket))
-	retiredEpochAgain, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerEpochPrefix, bucket)).Int64()
-	require.NoError(t, err)
-	require.Equal(t, retiredEpoch, retiredEpochAgain)
+	require.Equal(t, retiredEpoch, schedulerTestBucketState(t, cache, bucket).epoch)
 
 	// New readers miss because ready/active were removed atomically. A reader that
 	// captured activeVersion before retirement may still finish against that version.
 	_, hit, err := cache.GetSnapshot(ctx, bucket)
 	require.NoError(t, err)
 	require.False(t, hit)
-	ids, err := cache.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, activeVersion), 0, -1).Result()
-	require.NoError(t, err)
-	require.Equal(t, []string{"4101"}, ids)
-	ttl, err := cache.rdb.TTL(ctx, schedulerSnapshotKey(bucket, activeVersion)).Result()
-	require.NoError(t, err)
-	require.Positive(t, ttl)
-	require.LessOrEqual(t, ttl, time.Duration(snapshotGraceTTLSeconds)*time.Second)
+	ids, ok := schedulerTestBucketState(t, cache, bucket).snapshotIDs(activeVersion, cache.now())
+	require.True(t, ok)
+	require.Equal(t, []int64{4101}, ids)
+	expiry := schedulerTestBucketState(t, cache, bucket).snapshotExpiry[activeVersion]
+	require.True(t, expiry.After(fakeNow))
+	require.LessOrEqual(t, expiry, fakeNow.Add(snapshotGraceTTLSeconds*time.Second))
 
 	buckets, err := cache.ListBuckets(ctx)
 	require.NoError(t, err)
@@ -639,26 +616,19 @@ func TestSchedulerCacheBucketRetirementFencesWritersAndReopen(t *testing.T) {
 	require.True(t, otherHit)
 	require.Len(t, otherSnapshot, 1)
 	require.Equal(t, otherAccount.ID, otherSnapshot[0].ID)
-	otherEpochAfter, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerEpochPrefix, otherBucket)).Int64()
-	require.NoError(t, err)
-	require.Equal(t, otherEpoch, otherEpochAfter)
+	require.Equal(t, otherEpoch, schedulerTestBucketState(t, cache, otherBucket).epoch)
 
 	_, err = cache.CaptureBucketWriteToken(ctx, bucket)
 	require.ErrorIs(t, err, service.ErrSchedulerBucketRetired)
-	versionBeforeRejectedWrite, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerVersionPrefix, bucket)).Int64()
-	require.NoError(t, err)
+	versionBeforeRejectedWrite := schedulerTestBucketState(t, cache, bucket).versionCounter
 	err = cache.SetSnapshot(ctx, bucket, token, []service.Account{account})
 	require.ErrorIs(t, err, service.ErrSchedulerBucketRetired)
-	versionAfterRejectedWrite, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerVersionPrefix, bucket)).Int64()
-	require.NoError(t, err)
-	require.Equal(t, versionBeforeRejectedWrite, versionAfterRejectedWrite, "fenced writers must not allocate a new version")
-	retired, err := cache.rdb.Exists(ctx, schedulerBucketKey(schedulerRetiredPrefix, bucket)).Result()
-	require.NoError(t, err)
-	require.EqualValues(t, 1, retired, "ordinary writers must never clear the tombstone")
-	mr.FastForward(time.Duration(snapshotGraceTTLSeconds+1) * time.Second)
-	exists, err := cache.rdb.Exists(ctx, schedulerSnapshotKey(bucket, activeVersion)).Result()
-	require.NoError(t, err)
-	require.Zero(t, exists, "retired active snapshot must expire after the in-flight grace period")
+	require.Equal(t, versionBeforeRejectedWrite, schedulerTestBucketState(t, cache, bucket).versionCounter,
+		"fenced writers must not allocate a new version")
+	require.True(t, schedulerTestBucketState(t, cache, bucket).retired, "ordinary writers must never clear the tombstone")
+	fakeNow = fakeNow.Add(time.Duration(snapshotGraceTTLSeconds+1) * time.Second)
+	_, ok = schedulerTestBucketState(t, cache, bucket).snapshotIDs(activeVersion, cache.now())
+	require.False(t, ok, "retired active snapshot must expire after the in-flight grace period")
 
 	newToken, err := cache.ReopenBucket(ctx, bucket)
 	require.NoError(t, err)
@@ -695,23 +665,17 @@ func TestSchedulerCacheActivationIsFencedAfterRetire(t *testing.T) {
 	require.NoError(t, err)
 
 	// Deterministic race C: retirement and authoritative reopen both happen after
-	// INCR/write but before the old writer activates.
+	// version allocation/write but before the old writer activates.
 	require.NoError(t, cache.RetireBucket(ctx, bucket))
 	_, err = cache.ReopenBucket(ctx, bucket)
 	require.NoError(t, err)
 	err = cache.activateSnapshotVersion(ctx, bucket, token, version)
 	require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
 
-	exists, err := cache.rdb.Exists(ctx, schedulerSnapshotKey(bucket, version)).Result()
-	require.NoError(t, err)
-	require.Zero(t, exists, "fenced activation must delete its unpublished snapshot")
-	exists, err = cache.rdb.Exists(
-		ctx,
-		schedulerBucketKey(schedulerReadyPrefix, bucket),
-		schedulerBucketKey(schedulerActivePrefix, bucket),
-	).Result()
-	require.NoError(t, err)
-	require.Zero(t, exists)
+	b := schedulerTestBucketState(t, cache, bucket)
+	require.NotContains(t, b.snapshots, version, "fenced activation must delete its unpublished snapshot")
+	require.False(t, b.ready)
+	require.Empty(t, b.activeVersion)
 	buckets, err := cache.ListBuckets(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, buckets, bucket)
@@ -754,18 +718,23 @@ func TestSchedulerCacheConcurrentReopenReturnsSameToken(t *testing.T) {
 
 func TestSchedulerCacheReopenExpiresPreviousActiveSnapshot(t *testing.T) {
 	ctx := context.Background()
-	cache, mr := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
+	fakeNow := time.Now()
+	cache.nowFn = func() time.Time { return fakeNow }
+
 	bucket := service.SchedulerBucket{GroupID: 52, Platform: service.PlatformGemini, Mode: service.SchedulerModeForced}
 	account := service.Account{ID: 5201, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey}
 
 	oldToken, err := cache.CaptureBucketWriteToken(ctx, bucket)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, bucket, oldToken, []service.Account{account}))
-	oldVersion, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
-	require.NoError(t, err)
+	oldVersion := schedulerTestBucketState(t, cache, bucket).activeVersion
+
+	// 手动构造退休状态（等价原测试直接写 Redis epoch/retired 键）
 	retiredEpoch := oldToken.Epoch + 1
-	require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerEpochPrefix, bucket), retiredEpoch, 0).Err())
-	require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerRetiredPrefix, bucket), retiredEpoch, 0).Err())
+	b := schedulerTestBucketState(t, cache, bucket)
+	b.epoch = retiredEpoch
+	b.retired = true
 
 	newToken, err := cache.ReopenBucket(ctx, bucket)
 	require.NoError(t, err)
@@ -773,16 +742,14 @@ func TestSchedulerCacheReopenExpiresPreviousActiveSnapshot(t *testing.T) {
 	_, hit, err := cache.GetSnapshot(ctx, bucket)
 	require.NoError(t, err)
 	require.False(t, hit)
-	ttl, err := cache.rdb.TTL(ctx, schedulerSnapshotKey(bucket, oldVersion)).Result()
-	require.NoError(t, err)
-	require.Positive(t, ttl)
-	require.LessOrEqual(t, ttl, time.Duration(snapshotGraceTTLSeconds)*time.Second)
+	expiry := schedulerTestBucketState(t, cache, bucket).snapshotExpiry[oldVersion]
+	require.True(t, expiry.After(fakeNow))
+	require.LessOrEqual(t, expiry, fakeNow.Add(snapshotGraceTTLSeconds*time.Second))
 
 	require.ErrorIs(t, cache.SetSnapshot(ctx, bucket, oldToken, []service.Account{account}), service.ErrSchedulerBucketWriteFenced)
-	mr.FastForward(time.Duration(snapshotGraceTTLSeconds+1) * time.Second)
-	exists, err := cache.rdb.Exists(ctx, schedulerSnapshotKey(bucket, oldVersion)).Result()
-	require.NoError(t, err)
-	require.Zero(t, exists)
+	fakeNow = fakeNow.Add(time.Duration(snapshotGraceTTLSeconds+1) * time.Second)
+	_, ok := schedulerTestBucketState(t, cache, bucket).snapshotIDs(oldVersion, cache.now())
+	require.False(t, ok)
 	require.NoError(t, cache.SetSnapshot(ctx, bucket, newToken, []service.Account{account}))
 }
 
@@ -838,7 +805,9 @@ func TestSchedulerCacheGroupLifecycleLeaseConcurrentAcquireSingleOwner(t *testin
 
 func TestSchedulerCacheGroupLifecycleLeaseStaleReleaseCannotDeleteSuccessor(t *testing.T) {
 	ctx := context.Background()
-	cache, mr := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
+	fakeNow := time.Now()
+	cache.nowFn = func() time.Time { return fakeNow }
 	const groupID int64 = 72
 	const ttl = time.Minute
 
@@ -846,16 +815,14 @@ func TestSchedulerCacheGroupLifecycleLeaseStaleReleaseCannotDeleteSuccessor(t *t
 	require.NoError(t, err)
 	require.True(t, acquired)
 
-	mr.FastForward(ttl + time.Second)
+	fakeNow = fakeNow.Add(ttl + time.Second)
 	second, acquired, err := cache.TryAcquireGroupLifecycleLease(ctx, groupID, ttl)
 	require.NoError(t, err)
 	require.True(t, acquired)
 	require.NotEqual(t, first.OwnerToken, second.OwnerToken)
 
 	require.ErrorIs(t, cache.ReleaseGroupLifecycleLease(ctx, first), service.ErrSchedulerGroupLifecycleLeaseLost)
-	owner, err := cache.rdb.Get(ctx, schedulerGroupLifecycleLockKey(groupID)).Result()
-	require.NoError(t, err)
-	require.Equal(t, second.OwnerToken, owner)
+	require.Equal(t, second.OwnerToken, cache.lifecycleLeases[groupID].ownerToken)
 
 	_, acquired, err = cache.TryAcquireGroupLifecycleLease(ctx, groupID, ttl)
 	require.NoError(t, err)
@@ -866,14 +833,16 @@ func TestSchedulerCacheGroupLifecycleLeaseStaleReleaseCannotDeleteSuccessor(t *t
 
 func TestSchedulerCacheGroupLifecycleLeaseExpiredReleaseIsLost(t *testing.T) {
 	ctx := context.Background()
-	cache, mr := newSchedulerCacheUnitWithRedis(t)
+	cache := newSchedulerCacheUnit(t)
+	fakeNow := time.Now()
+	cache.nowFn = func() time.Time { return fakeNow }
 	const groupID int64 = 73
 	const ttl = time.Minute
 
 	lease, acquired, err := cache.TryAcquireGroupLifecycleLease(ctx, groupID, ttl)
 	require.NoError(t, err)
 	require.True(t, acquired)
-	mr.FastForward(ttl + time.Second)
+	fakeNow = fakeNow.Add(ttl + time.Second)
 
 	require.ErrorIs(t, cache.ReleaseGroupLifecycleLease(ctx, lease), service.ErrSchedulerGroupLifecycleLeaseLost)
 }
@@ -903,12 +872,8 @@ func TestSchedulerCacheGroupLifecycleLeaseWrongOwnerAndCrossGroupAreLost(t *test
 	crossGroup.GroupID = secondGroupID
 	require.ErrorIs(t, cache.ReleaseGroupLifecycleLease(ctx, crossGroup), service.ErrSchedulerGroupLifecycleLeaseLost)
 
-	firstOwner, err := cache.rdb.Get(ctx, schedulerGroupLifecycleLockKey(firstGroupID)).Result()
-	require.NoError(t, err)
-	require.Equal(t, first.OwnerToken, firstOwner)
-	secondOwner, err := cache.rdb.Get(ctx, schedulerGroupLifecycleLockKey(secondGroupID)).Result()
-	require.NoError(t, err)
-	require.Equal(t, second.OwnerToken, secondOwner)
+	require.Equal(t, first.OwnerToken, cache.lifecycleLeases[firstGroupID].ownerToken)
+	require.Equal(t, second.OwnerToken, cache.lifecycleLeases[secondGroupID].ownerToken)
 
 	require.NoError(t, cache.ReleaseGroupLifecycleLease(ctx, first))
 	require.NoError(t, cache.ReleaseGroupLifecycleLease(ctx, second))
@@ -929,9 +894,7 @@ func TestSchedulerCacheGroupLifecycleLeaseCanceledContextFailsClosed(t *testing.
 	require.NoError(t, err)
 	require.True(t, acquired)
 	require.ErrorIs(t, cache.ReleaseGroupLifecycleLease(canceledCtx, lease), context.Canceled)
-	owner, err := cache.rdb.Get(ctx, schedulerGroupLifecycleLockKey(lease.GroupID)).Result()
-	require.NoError(t, err)
-	require.Equal(t, lease.OwnerToken, owner)
+	require.Equal(t, lease.OwnerToken, cache.lifecycleLeases[lease.GroupID].ownerToken)
 	require.NoError(t, cache.ReleaseGroupLifecycleLease(ctx, lease))
 }
 
@@ -952,9 +915,7 @@ func TestSchedulerCacheGroupLifecycleLeaseRejectsInvalidInput(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	require.ErrorIs(t, cache.ReleaseGroupLifecycleLease(canceledCtx, service.SchedulerGroupLifecycleLease{}), service.ErrSchedulerGroupLifecycleLeaseInvalid)
-	keys, err := cache.rdb.DBSize(ctx).Result()
-	require.NoError(t, err)
-	require.Zero(t, keys)
+	require.Empty(t, cache.lifecycleLeases, "invalid calls must not create lease state")
 }
 
 var schedulerCachePayloadBenchmarkSink int
@@ -984,7 +945,7 @@ func BenchmarkSchedulerCacheAccountPayloadReuse(b *testing.B) {
 					b.Fatal(err)
 				}
 				// 第二个桶仍构造成员，只跳过账号 JSON 与全局账号键。
-				total += len(schedulerSnapshotMembers(ids))
+				total += len(schedulerSnapshotIDs(ids))
 				schedulerCachePayloadBenchmarkSink = total
 			}
 		})
@@ -1013,7 +974,7 @@ func BenchmarkSchedulerCacheAccountPayloadReuse(b *testing.B) {
 }
 
 func benchmarkSchedulerLegacySnapshotPayload(accounts []service.Account) (int, error) {
-	cacheable := make([]service.Account, 0, len(accounts))
+	cacheable := make([]int64, 0, len(accounts))
 	total := 0
 	for _, account := range accounts {
 		full, meta, err := marshalSchedulerCacheAccount(account)
@@ -1021,13 +982,9 @@ func benchmarkSchedulerLegacySnapshotPayload(accounts []service.Account) (int, e
 			continue
 		}
 		total += len(full) + len(meta)
-		cacheable = append(cacheable, account)
+		cacheable = append(cacheable, account.ID)
 	}
-	members := make([]redis.Z, 0, len(cacheable))
-	for idx, account := range cacheable {
-		members = append(members, redis.Z{Score: float64(idx), Member: strconv.FormatInt(account.ID, 10)})
-	}
-	return total + len(members), nil
+	return total + len(schedulerSnapshotIDs(cacheable)), nil
 }
 
 func benchmarkSchedulerReusableSnapshotPayload(accounts []service.Account) ([]int64, int, error) {
@@ -1041,7 +998,7 @@ func benchmarkSchedulerReusableSnapshotPayload(accounts []service.Account) ([]in
 		total += len(full) + len(meta)
 		accountIDs = append(accountIDs, account.ID)
 	}
-	total += len(schedulerSnapshotMembers(accountIDs))
+	total += len(schedulerSnapshotIDs(accountIDs))
 	return accountIDs, total, nil
 }
 

@@ -9,25 +9,33 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
-	tlsFPProfileCacheKey  = "tls_fingerprint_profiles"
-	tlsFPProfilePubSubKey = "tls_fingerprint_profiles_updated"
-	tlsFPProfileCacheTTL  = 24 * time.Hour
+	tlsFPProfileCacheKey = "tls_fingerprint_profiles"
+	tlsFPProfileCacheTTL = 24 * time.Hour
 )
 
+// tlsFingerprintProfileCache TLS 指纹模板缓存（进程内实现）。
+//
+// 单机单进程语义说明：
+//   - 原 Redis pub/sub 跨实例广播退化为进程内订阅列表：NotifyUpdate 直接调用
+//     本进程内所有 SubscribeUpdates 注册的 handler，单进程下与广播语义等价。
 type tlsFingerprintProfileCache struct {
-	rdb        *redis.Client
+	store      *memoryStore
 	localCache []*model.TLSFingerprintProfile
 	localMu    sync.RWMutex
+
+	subsMu sync.Mutex
+	nextID int64
+	subs   map[int64]func()
 }
 
 // NewTLSFingerprintProfileCache 创建 TLS 指纹模板缓存
-func NewTLSFingerprintProfileCache(rdb *redis.Client) service.TLSFingerprintProfileCache {
+func NewTLSFingerprintProfileCache(store *memoryStore) service.TLSFingerprintProfileCache {
 	return &tlsFingerprintProfileCache{
-		rdb: rdb,
+		store: store,
+		subs:  make(map[int64]func()),
 	}
 }
 
@@ -41,16 +49,13 @@ func (c *tlsFingerprintProfileCache) Get(ctx context.Context) ([]*model.TLSFinge
 	}
 	c.localMu.RUnlock()
 
-	data, err := c.rdb.Get(ctx, tlsFPProfileCacheKey).Bytes()
-	if err != nil {
-		if err != redis.Nil {
-			slog.Warn("tls_fp_profile_cache_get_failed", "error", err)
-		}
+	data, found := c.store.Get(tlsFPProfileCacheKey)
+	if !found {
 		return nil, false
 	}
 
 	var profiles []*model.TLSFingerprintProfile
-	if err := json.Unmarshal(data, &profiles); err != nil {
+	if err := json.Unmarshal([]byte(data), &profiles); err != nil {
 		slog.Warn("tls_fp_profile_cache_unmarshal_failed", "error", err)
 		return nil, false
 	}
@@ -69,9 +74,7 @@ func (c *tlsFingerprintProfileCache) Set(ctx context.Context, profiles []*model.
 		return err
 	}
 
-	if err := c.rdb.Set(ctx, tlsFPProfileCacheKey, data, tlsFPProfileCacheTTL).Err(); err != nil {
-		return err
-	}
+	c.store.Set(tlsFPProfileCacheKey, string(data), tlsFPProfileCacheTTL)
 
 	c.localMu.Lock()
 	c.localCache = profiles
@@ -86,37 +89,44 @@ func (c *tlsFingerprintProfileCache) Invalidate(ctx context.Context) error {
 	c.localCache = nil
 	c.localMu.Unlock()
 
-	return c.rdb.Del(ctx, tlsFPProfileCacheKey).Err()
+	c.store.Delete(tlsFPProfileCacheKey)
+	return nil
 }
 
-// NotifyUpdate 通知其他实例刷新缓存
+// NotifyUpdate 通知所有订阅者刷新缓存（单进程：直接调用已注册的 handler）
 func (c *tlsFingerprintProfileCache) NotifyUpdate(ctx context.Context) error {
-	return c.rdb.Publish(ctx, tlsFPProfilePubSubKey, "refresh").Err()
+	c.subsMu.Lock()
+	subs := make([]func(), 0, len(c.subs))
+	for _, handler := range c.subs {
+		subs = append(subs, handler)
+	}
+	c.subsMu.Unlock()
+
+	for _, handler := range subs {
+		handler()
+	}
+	return nil
 }
 
-// SubscribeUpdates 订阅缓存更新通知
+// SubscribeUpdates 订阅缓存更新通知（ctx 取消后自动退订）
 func (c *tlsFingerprintProfileCache) SubscribeUpdates(ctx context.Context, handler func()) {
+	c.subsMu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.subs[id] = func() {
+		c.localMu.Lock()
+		c.localCache = nil
+		c.localMu.Unlock()
+
+		handler()
+	}
+	c.subsMu.Unlock()
+
 	go func() {
-		sub := c.rdb.Subscribe(ctx, tlsFPProfilePubSubKey)
-		defer func() { _ = sub.Close() }()
-
-		ch := sub.Channel()
-		for {
-			select {
-			case <-ctx.Done():
-				slog.Debug("tls_fp_profile_cache_subscriber_stopped", "reason", "context_done")
-				return
-			case msg := <-ch:
-				if msg == nil {
-					slog.Warn("tls_fp_profile_cache_subscriber_stopped", "reason", "channel_closed")
-					return
-				}
-				c.localMu.Lock()
-				c.localCache = nil
-				c.localMu.Unlock()
-
-				handler()
-			}
-		}
+		<-ctx.Done()
+		slog.Debug("tls_fp_profile_cache_subscriber_stopped", "reason", "context_done")
+		c.subsMu.Lock()
+		delete(c.subs, id)
+		c.subsMu.Unlock()
 	}()
 }

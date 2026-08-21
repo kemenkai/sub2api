@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 
 	entsql "entgo.io/ent/dialect/sql"
 )
@@ -342,6 +342,21 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 		return translatePersistenceError(err, service.ErrUserNotFound, service.ErrEmailExists)
 	}
 
+	// PG 触发器 trg_users_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// status/role 变化会使该用户所有 key 的认证快照失效。
+	authCacheInvalidated := false
+	if fields.Status && existing.Status != updated.Status {
+		authCacheInvalidated = true
+	}
+	if fields.Role && existing.Role != updated.Role {
+		authCacheInvalidated = true
+	}
+	if authCacheInvalidated {
+		if err := enqueueAuthCacheInvalidationForUser(txCtx, txAwareSQLExecutor(txCtx, r.sql, txClient), updated.ID); err != nil {
+			return err
+		}
+	}
+
 	if fields.AllowedGroups {
 		if err := r.syncUserAllowedGroupsWithClient(txCtx, txClient, updated.ID, userIn.AllowedGroups); err != nil {
 			return err
@@ -512,7 +527,9 @@ func (r *userRepository) deleteUser(ctx context.Context, exec *dbent.Client, id 
 	if affected == 0 {
 		return service.ErrUserNotFound
 	}
-	return nil
+	// PG 触发器 trg_users_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// 用户删除（含软删除 deleted_at 变化）失效其名下所有 key 的认证快照。
+	return enqueueAuthCacheInvalidationForUser(ctx, sqlExecutorFromEntClient(exec), id)
 }
 
 func (r *userRepository) List(ctx context.Context, params pagination.PaginationParams) ([]service.User, *pagination.PaginationResult, error) {
@@ -716,14 +733,14 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
-	const query = `
+	query := fmt.Sprintf(`
 		SELECT user_id, MAX(created_at) AS last_used_at
 		FROM usage_logs
-		WHERE user_id = ANY($1)
+		WHERE user_id IN (%s)
 		GROUP BY user_id
-	`
+	`, inClause(1, len(userIDs)))
 
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))
+	rows, err := r.sql.QueryContext(ctx, query, int64Args(userIDs)...)
 	if err != nil {
 		return nil, err
 	}
@@ -787,7 +804,7 @@ func (r *userRepository) filterUsersByAttributes(ctx context.Context, attrs map[
 	args := make([]any, 0, len(attrs)*2+1)
 	argIndex := 1
 	for attrID, value := range attrs {
-		clauses = append(clauses, fmt.Sprintf("(attribute_id = $%d AND value ILIKE $%d)", argIndex, argIndex+1))
+		clauses = append(clauses, fmt.Sprintf("(attribute_id = $%d AND value LIKE $%d)", argIndex, argIndex+1))
 		args = append(args, attrID, "%"+value+"%")
 		argIndex += 2
 	}
@@ -843,11 +860,11 @@ func (r *userRepository) UpdateBalance(ctx context.Context, id int64, amount flo
 func (r *userRepository) ApplyRedeemBalanceAdjustment(ctx context.Context, id int64, delta float64) error {
 	const updateSQL = `
 		UPDATE users
-		SET balance = GREATEST(balance + $1, 0), updated_at = NOW()
+		SET balance = max(balance + $1, 0), updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL
 	`
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(ctx, updateSQL, delta, id)
+	result, err := client.ExecContext(ctx, updateSQL, delta, id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -893,44 +910,58 @@ func (r *userRepository) DeductBalance(ctx context.Context, id int64, amount flo
 // DeductAvailableBalance atomically deducts min(amount, max(balance, 0)).
 // Unlike DeductBalance, this refund-specific operation never increases an
 // existing deficit or permits a concurrent deduction to cause an overdraft.
+//
+// PG 版用 CTE + FOR UPDATE 在一条语句内完成；SQLite 不支持写 CTE，改为短事务内
+// 先读旧余额再原子扣减（MaxOpenConns=1 下事务独占连接，读写之间不会被插队）。
 func (r *userRepository) DeductAvailableBalance(ctx context.Context, id int64, amount float64) (deducted float64, err error) {
 	if amount < 0 {
 		return 0, fmt.Errorf("deduction amount must be nonnegative")
 	}
-	const updateSQL = `
-		WITH target AS (
-			SELECT id, balance
-			FROM users
-			WHERE id = $2 AND deleted_at IS NULL
-			FOR UPDATE
-		), updated AS (
-			UPDATE users AS u
-			SET balance = target.balance - LEAST($1, GREATEST(target.balance, 0)), updated_at = NOW()
-			FROM target
-			WHERE u.id = target.id AND u.deleted_at IS NULL
-			RETURNING target.balance - u.balance AS deducted
-		)
-		SELECT deducted FROM updated
-	`
-	rows, err := clientFromContext(ctx, r.client).QueryContext(ctx, updateSQL, amount, id)
+
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return 0, err
+	}
+	client := r.client
+	if err == nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	} else if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		client = existingTx.Client()
+	}
+
+	var oldBalance float64
+	err = scanSingleRow(ctx, client,
+		`SELECT balance FROM users WHERE id = $1 AND deleted_at IS NULL`,
+		[]any{id}, &oldBalance)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, service.ErrUserNotFound
+		}
+		return 0, err
+	}
+	deducted = math.Min(amount, math.Max(oldBalance, 0))
+
+	result, err := client.ExecContext(ctx, `
+		UPDATE users
+		SET balance = balance - $1, updated_at = $3
+		WHERE id = $2 AND deleted_at IS NULL
+	`, deducted, id, time.Now())
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-	if !rows.Next() {
-		if rowsErr := rows.Err(); rowsErr != nil {
-			return 0, rowsErr
-		}
+	if affected, affErr := result.RowsAffected(); affErr != nil {
+		return 0, affErr
+	} else if affected == 0 {
 		return 0, service.ErrUserNotFound
 	}
-	if err := rows.Scan(&deducted); err != nil {
-		return 0, err
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
 	}
-	return deducted, rows.Err()
+	return deducted, nil
 }
 
 // AdjustBalance 原子地把 delta 累加到余额上，结果为负时整条语句不生效。
@@ -939,11 +970,11 @@ func (r *userRepository) DeductAvailableBalance(ctx context.Context, id int64, a
 func (r *userRepository) AdjustBalance(ctx context.Context, id int64, delta float64) (service.BalanceChange, error) {
 	const updateSQL = `
 		UPDATE users
-		SET balance = balance + $1, updated_at = NOW()
+		SET balance = balance + $1, updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL AND balance + $1 >= 0
 		RETURNING balance - $1, balance
 	`
-	change, ok, err := scanBalanceChange(ctx, clientFromContext(ctx, r.client), updateSQL, delta, id)
+	change, ok, err := scanBalanceChange(ctx, clientFromContext(ctx, r.client), updateSQL, delta, id, time.Now())
 	if err != nil {
 		return service.BalanceChange{}, err
 	}
@@ -960,6 +991,9 @@ func (r *userRepository) AdjustBalance(ctx context.Context, id int64, delta floa
 }
 
 // SetBalance 原子地把余额置为 value，并返回变更前后的值。
+//
+// PG 版用 UPDATE ... FROM ... RETURNING 同时取回旧值；SQLite 的 RETURNING 只能
+// 引用被更新表的列，改为短事务内先读旧值再写入（单连接下事务内串行，语义等价）。
 func (r *userRepository) SetBalance(ctx context.Context, id int64, value float64) (service.BalanceChange, error) {
 	if value < 0 {
 		// 连同当前余额一起返回，便于上层给出可读的错误信息。
@@ -969,21 +1003,50 @@ func (r *userRepository) SetBalance(ctx context.Context, id int64, value float64
 		}
 		return service.BalanceChange{Old: current, New: value}, service.ErrBalanceNegative
 	}
-	const updateSQL = `
-		UPDATE users AS u
-		SET balance = $1, updated_at = NOW()
-		FROM (SELECT id, balance FROM users WHERE id = $2 AND deleted_at IS NULL) AS prev
-		WHERE u.id = prev.id AND u.deleted_at IS NULL
-		RETURNING prev.balance, u.balance
-	`
-	change, ok, err := scanBalanceChange(ctx, clientFromContext(ctx, r.client), updateSQL, value, id)
+
+	tx, err := r.client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return service.BalanceChange{}, err
+	}
+	client := r.client
+	if err == nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	} else if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		client = existingTx.Client()
+	}
+
+	var oldBalance float64
+	err = scanSingleRow(ctx, client,
+		`SELECT balance FROM users WHERE id = $1 AND deleted_at IS NULL`,
+		[]any{id}, &oldBalance)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return service.BalanceChange{}, service.ErrUserNotFound
+		}
+		return service.BalanceChange{}, err
+	}
+
+	result, err := client.ExecContext(ctx, `
+		UPDATE users
+		SET balance = $1, updated_at = $3
+		WHERE id = $2 AND deleted_at IS NULL
+	`, value, id, time.Now())
 	if err != nil {
 		return service.BalanceChange{}, err
 	}
-	if !ok {
+	if affected, affErr := result.RowsAffected(); affErr != nil {
+		return service.BalanceChange{}, affErr
+	} else if affected == 0 {
 		return service.BalanceChange{}, service.ErrUserNotFound
 	}
-	return change, nil
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return service.BalanceChange{}, err
+		}
+	}
+	return service.BalanceChange{Old: oldBalance, New: value}, nil
 }
 
 // currentBalance 读取用户当前余额，用户不存在时返回 ErrUserNotFound。
@@ -1048,11 +1111,11 @@ func (r *userRepository) UpdateConcurrency(ctx context.Context, id int64, amount
 func (r *userRepository) ApplyRedeemConcurrencyAdjustment(ctx context.Context, id int64, delta int) error {
 	const updateSQL = `
 		UPDATE users
-		SET concurrency = GREATEST(concurrency + $1, 0), updated_at = NOW()
+		SET concurrency = max(concurrency + $1, 0), updated_at = $3
 		WHERE id = $2 AND deleted_at IS NULL
 	`
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(ctx, updateSQL, delta, id)
+	result, err := client.ExecContext(ctx, updateSQL, delta, id, time.Now())
 	if err != nil {
 		return err
 	}
@@ -1074,8 +1137,8 @@ func (r *userRepository) BatchSetConcurrency(ctx context.Context, userIDs []int6
 		value = 0
 	}
 	res, err := r.sql.ExecContext(ctx,
-		"UPDATE users SET concurrency = $1, updated_at = NOW() WHERE id = ANY($2) AND deleted_at IS NULL",
-		value, pq.Array(userIDs))
+		fmt.Sprintf("UPDATE users SET concurrency = $1, updated_at = $2 WHERE id IN (%s) AND deleted_at IS NULL", inClause(3, len(userIDs))),
+		append([]any{value, time.Now()}, int64Args(userIDs)...)...)
 	if err != nil {
 		return 0, fmt.Errorf("batch set concurrency: %w", err)
 	}
@@ -1088,8 +1151,8 @@ func (r *userRepository) BatchAddConcurrency(ctx context.Context, userIDs []int6
 		return 0, nil
 	}
 	res, err := r.sql.ExecContext(ctx,
-		"UPDATE users SET concurrency = GREATEST(concurrency + $1, 0), updated_at = NOW() WHERE id = ANY($2) AND deleted_at IS NULL",
-		delta, pq.Array(userIDs))
+		fmt.Sprintf("UPDATE users SET concurrency = max(concurrency + $1, 0), updated_at = $2 WHERE id IN (%s) AND deleted_at IS NULL", inClause(3, len(userIDs))),
+		append([]any{delta, time.Now()}, int64Args(userIDs)...)...)
 	if err != nil {
 		return 0, fmt.Errorf("batch add concurrency: %w", err)
 	}
@@ -1114,13 +1177,14 @@ func (r *userRepository) BatchUpdateLimits(ctx context.Context, userIDs []int64,
 		args = append(args, value)
 		setClauses = append(setClauses, fmt.Sprintf("rpm_limit = $%d", len(args)))
 	}
-	setClauses = append(setClauses, "updated_at = NOW()")
-	args = append(args, pq.Array(userIDs))
+	setClauses = append(setClauses, fmt.Sprintf("updated_at = $%d", len(args)+1))
+	args = append(args, time.Now())
+	args = append(args, int64Args(userIDs)...)
 
 	query := fmt.Sprintf(
-		"UPDATE users SET %s WHERE id = ANY($%d) AND deleted_at IS NULL",
+		"UPDATE users SET %s WHERE id IN (%s) AND deleted_at IS NULL",
 		strings.Join(setClauses, ", "),
-		len(args),
+		inClause(len(args)-len(userIDs)+1, len(userIDs)),
 	)
 	res, err := r.sql.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -1326,11 +1390,52 @@ func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int
 	if isSQLNoRowsError(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// PG 触发器 trg_user_allowed_groups_auth_cache_invalidation（迁移 184）的 Go 等价：
+	// INSERT 时若目标分组为 is_exclusive，失效该 (user, group) 绑定的 key。
+	return r.enqueueAllowedGroupInvalidation(ctx, userID, []int64{groupID})
+}
+
+// enqueueAllowedGroupInvalidation 对涉及的分组做 is_exclusive 判定后，按
+// (userID, groupID) 配对失效 API key 认证缓存（迁移 184 触发器的 Go 等价）。
+func (r *userRepository) enqueueAllowedGroupInvalidation(ctx context.Context, userID int64, groupIDs []int64) error {
+	exec := txAwareSQLExecutor(ctx, r.sql, r.client)
+	exclusive, err := groupExclusiveIDs(ctx, exec, groupIDs)
+	if err != nil {
+		return err
+	}
+	for _, groupID := range groupIDs {
+		if !exclusive[groupID] {
+			continue
+		}
+		if err := enqueueAuthCacheInvalidationForUserGroup(ctx, exec, userID, groupID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *userRepository) RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error) {
 	// 仅操作 user_allowed_groups 联接表，legacy users.allowed_groups 列已弃用。
+	// PG 触发器（迁移 184）：逐行 DELETE 时若分组 is_exclusive，失效该 (user, group) 的 key。
+	exec := txAwareSQLExecutor(ctx, r.sql, r.client)
+	exclusive, err := groupExclusiveIDs(ctx, exec, []int64{groupID})
+	if err != nil {
+		return 0, err
+	}
+	if exclusive[groupID] {
+		userIDs, qErr := r.listAllowedGroupUserIDs(ctx, groupID)
+		if qErr != nil {
+			return 0, qErr
+		}
+		for _, userID := range userIDs {
+			if err := enqueueAuthCacheInvalidationForUserGroup(ctx, exec, userID, groupID); err != nil {
+				return 0, err
+			}
+		}
+	}
 	affected, err := r.client.UserAllowedGroup.Delete().
 		Where(userallowedgroup.GroupIDEQ(groupID)).
 		Exec(ctx)
@@ -1340,9 +1445,28 @@ func (r *userRepository) RemoveGroupFromAllowedGroups(ctx context.Context, group
 	return int64(affected), nil
 }
 
+// listAllowedGroupUserIDs 返回 user_allowed_groups 中绑定指定分组的用户 ID（触发器移植用）。
+func (r *userRepository) listAllowedGroupUserIDs(ctx context.Context, groupID int64) ([]int64, error) {
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
+		Where(userallowedgroup.GroupIDEQ(groupID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	userIDs := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		userIDs = append(userIDs, row.UserID)
+	}
+	return userIDs, nil
+}
+
 // RemoveGroupFromUserAllowedGroups 移除单个用户的指定分组权限
 func (r *userRepository) RemoveGroupFromUserAllowedGroups(ctx context.Context, userID int64, groupID int64) error {
 	client := clientFromContext(ctx, r.client)
+	// PG 触发器（迁移 184）：DELETE 时若分组 is_exclusive，失效该 (user, group) 的 key。
+	if err := r.enqueueAllowedGroupInvalidation(ctx, userID, []int64{groupID}); err != nil {
+		return err
+	}
 	_, err := client.UserAllowedGroup.Delete().
 		Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDEQ(groupID)).
 		Exec(ctx)
@@ -1427,6 +1551,11 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 		}
 	}
 	if len(removed) > 0 {
+		// PG 触发器 trg_user_allowed_groups_auth_cache_invalidation（迁移 184）：
+		// DELETE 时若分组 is_exclusive，失效该 (user, group) 的 key。
+		if err := r.enqueueAllowedGroupInvalidation(ctx, userID, removed); err != nil {
+			return err
+		}
 		if _, err := client.UserAllowedGroup.Delete().
 			Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDIn(removed...)).
 			Exec(ctx); err != nil {
@@ -1435,9 +1564,11 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 	}
 
 	creates := make([]*dbent.UserAllowedGroupCreate, 0, len(desired))
+	added := make([]int64, 0, len(desired))
 	for groupID := range desired {
 		if _, present := existing[groupID]; !present {
 			creates = append(creates, client.UserAllowedGroup.Create().SetUserID(userID).SetGroupID(groupID))
+			added = append(added, groupID)
 		}
 	}
 	if len(creates) > 0 {
@@ -1449,6 +1580,10 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 			if isSQLNoRowsError(err) {
 				return nil
 			}
+			return err
+		}
+		// PG 触发器（迁移 184）：INSERT 时若分组 is_exclusive，失效该 (user, group) 的 key。
+		if err := r.enqueueAllowedGroupInvalidation(ctx, userID, added); err != nil {
 			return err
 		}
 	}

@@ -6,17 +6,21 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
-	redisServer := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
-	regular := NewConcurrencyCache(client, 15, 900)
-	live, ok := regular.(service.LiveConcurrencyCache)
+// newMemoryConcurrencyCache 创建内存实现的并发缓存，返回原始类型以便注入测试时钟。
+func newMemoryConcurrencyCache(t *testing.T, slotTTLMinutes, waitQueueTTLSeconds int) *concurrencyCache {
+	t.Helper()
+	cache, ok := NewConcurrencyCache(NewMemoryStore(), slotTTLMinutes, waitQueueTTLSeconds).(*concurrencyCache)
 	require.True(t, ok)
+	return cache
+}
+
+func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
+	regular := newMemoryConcurrencyCache(t, 15, 900)
+	var live service.LiveConcurrencyCache = regular
+
 	ctx := context.Background()
 
 	accountAcquired, err := regular.AcquireAccountSlot(ctx, 10, 1, "regular-account")
@@ -52,18 +56,21 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 }
 
 func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
-	redisServer := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
-	regular := NewConcurrencyCache(client, 15, 900)
-	live, ok := regular.(service.LiveConcurrencyCache)
-	require.True(t, ok)
+	regular := newMemoryConcurrencyCache(t, 15, 900)
+	var live service.LiveConcurrencyCache = regular
+
 	ctx := context.Background()
+
+	// 注入测试时钟以模拟时间流逝（替代原 miniredis FastForward）
+	fakeNow := time.Now().Unix()
+	regular.nowFn = func() int64 { return fakeNow }
 
 	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "expired-live", false)
 	require.NoError(t, err)
 	require.True(t, acquired)
 
-	redisServer.FastForward(61 * time.Second)
+	// 推进到 live lease TTL（60s）之后
+	fakeNow += 61
 	acquired, err = regular.AcquireAccountSlot(ctx, 10, 1, "ordinary-after-expiry")
 	require.NoError(t, err)
 	require.True(t, acquired)

@@ -198,11 +198,11 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 }
 
 func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID int64) (proxyProbeIdentity, error) {
+	// SQLite 单写者串行化，无需 FOR NO KEY UPDATE 行锁。
 	rows, err := client.QueryContext(ctx, `
 		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status
 		FROM proxies
 		WHERE id = $1 AND deleted_at IS NULL
-		FOR NO KEY UPDATE
 	`, proxyID)
 	if err != nil {
 		return proxyProbeIdentity{}, err
@@ -222,24 +222,29 @@ func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID i
 }
 
 func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
+	// jsonb 运算符改写：extra - 'key' → json_remove(extra, '$.key')；
+	// extra ? 'key' → json_type(extra, '$.key') IS NOT NULL（对 JSON null 也成立，与 PG 的 ? 一致）；
+	// extra -> 'key' <> 'null'::jsonb → json_type(...) <> 'null'。
 	rows, err := exec.QueryContext(ctx, `
 		UPDATE accounts
-		SET extra = COALESCE(extra, '{}'::jsonb)
-				- 'upstream_billing_probe'
-				- 'ollama_cloud_usage_snapshot',
-			updated_at = NOW()
+		SET extra = json_remove(
+				COALESCE(extra, '{}'),
+				'$.upstream_billing_probe',
+				'$.ollama_cloud_usage_snapshot'
+			),
+			updated_at = $2
 		WHERE proxy_id = $1
 			AND type = 'apikey'
 			AND (
-				(extra ? 'upstream_billing_probe'
-					AND extra -> 'upstream_billing_probe' <> 'null'::jsonb)
+				(json_type(extra, '$.upstream_billing_probe') IS NOT NULL
+					AND json_type(extra, '$.upstream_billing_probe') <> 'null')
 				OR (platform IN ('openai', 'anthropic')
-					AND extra ? 'ollama_cloud_usage_snapshot'
-					AND extra -> 'ollama_cloud_usage_snapshot' <> 'null'::jsonb)
+					AND json_type(extra, '$.ollama_cloud_usage_snapshot') IS NOT NULL
+					AND json_type(extra, '$.ollama_cloud_usage_snapshot') <> 'null')
 			)
 			AND deleted_at IS NULL
 		RETURNING id
-	`, proxyID)
+	`, proxyID, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -723,9 +728,10 @@ func (r *proxyRepository) sweepOneExpiredProxy(ctx context.Context, proxyID int6
 
 // sweepOneExpiredProxyOnExec 在给定的 sqlExecutor 上执行：标记 expired + 改投账号。
 func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec sqlExecutor, proxyID int64, target *int64, change bool) ([]int64, error) {
+	now := time.Now()
 	if _, err := exec.ExecContext(ctx,
-		`UPDATE proxies SET status=$1, updated_at=NOW() WHERE id=$2 AND deleted_at IS NULL`,
-		service.StatusExpired, proxyID); err != nil {
+		`UPDATE proxies SET status=$1, updated_at=$3 WHERE id=$2 AND deleted_at IS NULL`,
+		service.StatusExpired, proxyID, now); err != nil {
 		return nil, err
 	}
 	if !change {
@@ -742,28 +748,29 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		rows *sql.Rows
 		err  error
 	)
+	// jsonb 的 ? / - 运算符改写为 json_type / json_remove（语义见 invalidateProxyProbeSnapshots）。
 	if target == nil {
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=NULL, proxy_fallback_origin_id=$1,
 				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
+					WHEN type='apikey' AND json_type(extra, '$.upstream_billing_probe') IS NOT NULL
+					THEN json_remove(extra, '$.upstream_billing_probe')
 					ELSE extra
 				END,
-				updated_at=NOW()
+				updated_at=$2
 			WHERE proxy_id=$1 AND proxy_fallback_origin_id IS NULL AND deleted_at IS NULL
-			RETURNING id`, proxyID)
+			RETURNING id`, proxyID, now)
 	} else {
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=$1,
 				extra=CASE
-					WHEN type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
+					WHEN type='apikey' AND json_type(extra, '$.upstream_billing_probe') IS NOT NULL
+					THEN json_remove(extra, '$.upstream_billing_probe')
 					ELSE extra
 				END,
-				updated_at=NOW()
+				updated_at=$3
 			WHERE proxy_id=$1 AND proxy_fallback_origin_id IS NULL AND deleted_at IS NULL
-			RETURNING id`, proxyID, *target)
+			RETURNING id`, proxyID, *target, now)
 	}
 	if err != nil {
 		return nil, err
@@ -799,10 +806,13 @@ func (r *proxyRepository) CountExpired(ctx context.Context) (int64, error) {
 // CountExpiringSoon 返回即将到期（在 expiry_warn_days 天内）的活跃代理数量。
 func (r *proxyRepository) CountExpiringSoon(ctx context.Context, now time.Time) (int64, error) {
 	var c int64
+	// PG 原版为 expires_at <= $2 + (expiry_warn_days || ' days')::interval；
+	// SQLite 无 INTERVAL，且 DATETIME 列为 RFC3339 文本（SQLite 时间函数无法解析纳秒小数秒），
+	// 用 julianday(substr(...,1,19))（本地墙钟秒精度）做天数差比较。
 	err := scanSingleRow(ctx, r.sql, `
 		SELECT COUNT(*) FROM proxies
 		WHERE deleted_at IS NULL AND status=$1 AND expires_at IS NOT NULL
-		  AND expires_at > $2 AND expires_at <= $2 + (expiry_warn_days || ' days')::interval`,
+		  AND expires_at > $2 AND julianday(substr(expires_at, 1, 19)) <= julianday(substr($2, 1, 19)) + expiry_warn_days`,
 		[]any{service.StatusActive, now}, &c)
 	return c, err
 }

@@ -13,14 +13,25 @@ func TestCollectorHeaderValueAggregatesIntervals(t *testing.T) {
 	startedAt := time.Unix(100, 0)
 	collector := New(startedAt)
 	collector.Record(MetricDatabase, startedAt.Add(10*time.Millisecond), startedAt.Add(40*time.Millisecond), 2)
-	collector.Record(MetricRedis, startedAt.Add(30*time.Millisecond), startedAt.Add(50*time.Millisecond), 3)
 	collector.Record(dependencyMetricName("openai"), startedAt.Add(70*time.Millisecond), startedAt.Add(100*time.Millisecond), 1)
 	collector.Record(dependencyMetricName("github"), startedAt.Add(60*time.Millisecond), startedAt.Add(90*time.Millisecond), 1)
 
 	got := collector.HeaderValue(startedAt.Add(120*time.Millisecond), "miss")
-	want := `total;dur=120.0, app;dur=40.0, db;dur=30.0;desc="queries=2", redis;dur=20.0;desc="commands=3", cache;desc="miss", deps;dur=40.0;desc="calls=2", dep_github;dur=30.0;desc="calls=1", dep_openai;dur=30.0;desc="calls=1"`
+	want := `total;dur=120.0, app;dur=50.0, db;dur=30.0;desc="queries=2", cache;desc="miss", deps;dur=40.0;desc="calls=2", dep_github;dur=30.0;desc="calls=1", dep_openai;dur=30.0;desc="calls=1"`
 	if got != want {
 		t.Fatalf("HeaderValue() = %q, want %q", got, want)
+	}
+}
+
+func TestCollectorHeaderValueOmitsRedisMetric(t *testing.T) {
+	// 无 Redis 部署：即使仍有存量调用方记录 MetricRedis，Server-Timing 头也不输出 redis 段。
+	startedAt := time.Unix(100, 0)
+	collector := New(startedAt)
+	collector.Record(MetricRedis, startedAt.Add(10*time.Millisecond), startedAt.Add(20*time.Millisecond), 3)
+
+	got := collector.HeaderValue(startedAt.Add(50*time.Millisecond), "bypass")
+	if strings.Contains(got, "redis;") {
+		t.Fatalf("HeaderValue() = %q, must not contain redis segment", got)
 	}
 }
 

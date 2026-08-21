@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -79,7 +80,8 @@ func (r *channelMonitorV2Repository) pruneChannelMonitorV2Retention(ctx context.
 		return nil
 	}
 	for _, rule := range channelMonitorV2RetentionRules {
-		cutoff := channelMonitorV2RetentionCutoff(now, rule.retention)
+		// bucket_start 为 strftime/datetime 文本，cutoff 用同格式文本参数比较。
+		cutoff := sqliteUTCTimeText(channelMonitorV2RetentionCutoff(now, rule.retention))
 		var err error
 		if rule.bucketSeconds == 0 {
 			_, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE bucket_start < $1`, rule.table), cutoff)
@@ -108,7 +110,7 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 	if !start.Before(end) {
 		return nil
 	}
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -117,6 +119,11 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 			_ = tx.Rollback()
 		}
 	}()
+
+	// v2 聚合表 bucket_start 为 strftime/datetime 文本，删除边界用同格式文本参数；
+	// 源表（usage_logs/ops_error_logs）是驱动写入的 time.Time 格式，用 time.Time 参数。
+	startText := sqliteUTCTimeText(start)
+	endText := sqliteUTCTimeText(end)
 
 	// Idempotent window rewrite: drop existing facts/rollups in [start,end) then re-insert.
 	for _, table := range []string{
@@ -129,22 +136,38 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 		"channel_monitor_v2_user_metrics_1m",
 		"channel_monitor_v2_metrics_1m",
 	} {
-		if _, err = tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE bucket_start >= $1 AND bucket_start < $2", table), start, end); err != nil {
+		if _, err = tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE bucket_start >= $1 AND bucket_start < $2", table), startText, endText); err != nil {
 			return err
 		}
 	}
 
-	if _, err = tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2UsageMetricsSQL, channelMonitorV2PlatformSQL, channelMonitorV2ModelSQL), start, end); err != nil {
+	// SQL 常量内含 strftime 的 % 格式符，不能用 fmt.Sprintf，改用 token 替换。
+	dimReplacer := strings.NewReplacer("@PLATFORM@", channelMonitorV2PlatformSQL, "@MODEL@", channelMonitorV2ModelSQL)
+	if _, err = tx.ExecContext(ctx, dimReplacer.Replace(channelMonitorV2UsageMetricsSQL), start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 usage: %w", err)
 	}
-	if _, err = tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2UserMetricsSQL, channelMonitorV2PlatformSQL, channelMonitorV2ModelSQL), start, end); err != nil {
+	if _, err = tx.ExecContext(ctx, dimReplacer.Replace(channelMonitorV2UserMetricsSQL), start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 users: %w", err)
 	}
-	if _, err = tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2HistogramSQL, channelMonitorV2PlatformSQL, channelMonitorV2ModelSQL, channelMonitorV2HistogramBoundSQL("latency.value_ms")), start, end); err != nil {
+	histogramSQL := strings.NewReplacer(
+		"@BOUND@", channelMonitorV2HistogramBoundSQL("value_ms"),
+		"@PLATFORM@", channelMonitorV2PlatformSQL,
+		"@MODEL@", channelMonitorV2ModelSQL,
+	).Replace(channelMonitorV2HistogramSQL)
+	if _, err = tx.ExecContext(ctx, histogramSQL, start, end); err != nil {
 		return fmt.Errorf("aggregate channel monitor v2 histograms: %w", err)
 	}
-	if _, err = tx.ExecContext(ctx, channelMonitorV2ErrorAggregationSQL, start, end); err != nil {
-		return fmt.Errorf("aggregate channel monitor v2 errors: %w", err)
+	// 错误聚合：三条共享 classified CTE 的 upsert；$3 = 去重回看起点（chunk 前 90 分钟），
+	// $4/$5 = classified 桶过滤的文本边界。
+	lookbackStart := start.Add(-90 * time.Minute)
+	for _, upsert := range []string{
+		channelMonitorV2ErrorMetricsUpsertSQL,
+		channelMonitorV2ErrorUserMetricsUpsertSQL,
+		channelMonitorV2ErrorCategoryUpsertSQL,
+	} {
+		if _, err = tx.ExecContext(ctx, upsert, start, end, lookbackStart, startText, endText); err != nil {
+			return fmt.Errorf("aggregate channel monitor v2 errors: %w", err)
+		}
 	}
 	if err = r.recomputeFixedRollups(ctx, tx, start, end); err != nil {
 		return err
@@ -154,7 +177,9 @@ func (r *channelMonitorV2Repository) RecomputeRange(ctx context.Context, start, 
 	if err = r.pruneChannelMonitorV2Retention(ctx, tx, now); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, start, end); err != nil {
+	// $3 = 覆盖起点下限（now 截断到分钟 - 最大保留期），替代原 NOW() - INTERVAL '90 days'。
+	retentionFloor := now.Add(-channelMonitorV2RetentionRollup1d)
+	if _, err = tx.ExecContext(ctx, channelMonitorV2WatermarkSQL, start, end, retentionFloor); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -169,8 +194,8 @@ INSERT INTO channel_monitor_v2_metrics_1m (
   input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
   ttft_sum_ms, ttft_count, duration_sum_ms, duration_count, computed_at
 )
-SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s,
-       COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id::text))
+SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)), @PLATFORM@, COALESCE(ul.group_id, 0), @MODEL@,
+       COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id))
          FILTER (WHERE COALESCE(ul.request_type, 0) NOT IN (4, 6) AND ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.input_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.output_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
@@ -179,7 +204,7 @@ SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s,
        COALESCE(SUM(ul.first_token_ms) FILTER (WHERE ul.first_token_ms IS NOT NULL AND ` + usageLogSuccessFilterUL + `), 0),
        COUNT(ul.first_token_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.duration_ms) FILTER (WHERE ul.duration_ms IS NOT NULL AND ` + usageLogSuccessFilterUL + `), 0),
-       COUNT(ul.duration_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `), NOW()
+       COUNT(ul.duration_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `), CURRENT_TIMESTAMP
 FROM usage_logs ul
 LEFT JOIN groups g ON g.id = ul.group_id
 LEFT JOIN accounts a ON a.id = ul.account_id
@@ -192,8 +217,8 @@ INSERT INTO channel_monitor_v2_user_metrics_1m (
   input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
   ttft_sum_ms, ttft_count, duration_sum_ms, duration_count, computed_at
 )
-SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s, ul.user_id,
-       COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id::text))
+SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)), @PLATFORM@, COALESCE(ul.group_id, 0), @MODEL@, ul.user_id,
+       COUNT(DISTINCT COALESCE(NULLIF(ul.request_id, ''), 'usage:' || ul.id))
          FILTER (WHERE COALESCE(ul.request_type, 0) NOT IN (4, 6) AND ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.input_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
        COALESCE(SUM(ul.output_tokens) FILTER (WHERE ` + usageLogSuccessFilterUL + `), 0),
@@ -202,27 +227,64 @@ SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s, ul
        COALESCE(SUM(ul.first_token_ms) FILTER (WHERE ul.first_token_ms IS NOT NULL AND ` + usageLogSuccessFilterUL + `), 0),
        COUNT(ul.first_token_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `),
        COALESCE(SUM(ul.duration_ms) FILTER (WHERE ul.duration_ms IS NOT NULL AND ` + usageLogSuccessFilterUL + `), 0),
-       COUNT(ul.duration_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `), NOW()
+       COUNT(ul.duration_ms) FILTER (WHERE ` + usageLogSuccessFilterUL + `), CURRENT_TIMESTAMP
 FROM usage_logs ul
 LEFT JOIN groups g ON g.id = ul.group_id
 LEFT JOIN accounts a ON a.id = ul.account_id
 WHERE ul.created_at >= $1 AND ul.created_at < $2 AND ul.user_id IS NOT NULL
 GROUP BY 1, 2, 3, 4, 5`
 
+// 原 PG 实现用 CROSS JOIN LATERAL (VALUES ...) 同时展开 audience(0/ul.user_id) 与
+// metric(ttft/duration) 两个维度；SQLite 无 LATERAL，改为 4 路 UNION ALL 子查询，
+// 每路自行过滤对应的 value_ms（语义与 VALUES 展开 + WHERE 过滤等价）。
 const channelMonitorV2HistogramSQL = `
 INSERT INTO channel_monitor_v2_latency_histograms_1m (
   bucket_start, platform, group_id, model, user_id, metric, upper_bound_ms, sample_count
 )
-SELECT date_trunc('minute', ul.created_at), %s, COALESCE(ul.group_id, 0), %s,
-       audience.user_id, latency.metric, %s, COUNT(*)
-FROM usage_logs ul
-LEFT JOIN groups g ON g.id = ul.group_id
-LEFT JOIN accounts a ON a.id = ul.account_id
-CROSS JOIN LATERAL (VALUES (0::bigint), (ul.user_id)) audience(user_id)
-CROSS JOIN LATERAL (VALUES ('ttft'::text, ul.first_token_ms), ('duration'::text, ul.duration_ms)) latency(metric, value_ms)
-WHERE ul.created_at >= $1 AND ul.created_at < $2
-  AND audience.user_id IS NOT NULL AND latency.value_ms IS NOT NULL AND latency.value_ms >= 0
-  AND ` + usageLogSuccessFilterUL + `
+SELECT bucket_start, platform, group_id, model, user_id, metric, @BOUND@, COUNT(*)
+FROM (
+  SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)) AS bucket_start,
+         @PLATFORM@ AS platform, COALESCE(ul.group_id, 0) AS group_id, @MODEL@ AS model,
+         0 AS user_id, 'ttft' AS metric, ul.first_token_ms AS value_ms
+  FROM usage_logs ul
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
+  WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ul.first_token_ms IS NOT NULL AND ul.first_token_ms >= 0
+    AND ` + usageLogSuccessFilterUL + `
+  UNION ALL
+  SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)),
+         @PLATFORM@, COALESCE(ul.group_id, 0), @MODEL@,
+         0, 'duration', ul.duration_ms
+  FROM usage_logs ul
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
+  WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ul.duration_ms IS NOT NULL AND ul.duration_ms >= 0
+    AND ` + usageLogSuccessFilterUL + `
+  UNION ALL
+  SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)),
+         @PLATFORM@, COALESCE(ul.group_id, 0), @MODEL@,
+         ul.user_id, 'ttft', ul.first_token_ms
+  FROM usage_logs ul
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
+  WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ul.user_id IS NOT NULL
+    AND ul.first_token_ms IS NOT NULL AND ul.first_token_ms >= 0
+    AND ` + usageLogSuccessFilterUL + `
+  UNION ALL
+  SELECT strftime('%Y-%m-%d %H:%M:00', substr(ul.created_at, 1, 19)),
+         @PLATFORM@, COALESCE(ul.group_id, 0), @MODEL@,
+         ul.user_id, 'duration', ul.duration_ms
+  FROM usage_logs ul
+  LEFT JOIN groups g ON g.id = ul.group_id
+  LEFT JOIN accounts a ON a.id = ul.account_id
+  WHERE ul.created_at >= $1 AND ul.created_at < $2
+    AND ul.user_id IS NOT NULL
+    AND ul.duration_ms IS NOT NULL AND ul.duration_ms >= 0
+    AND ` + usageLogSuccessFilterUL + `
+)
 GROUP BY 1, 2, 3, 4, 5, 6, 7`
 
 func channelMonitorV2HistogramBoundSQL(column string) string {
@@ -239,79 +301,101 @@ ELSE 2147483647 END`
 }
 
 // Error dedup lookback: request_id branch is bounded by chunk start minus 90
-// minutes so candidate_ids never forces a full-history scan of ops_error_logs.
-const channelMonitorV2ErrorAggregationSQL = `
-WITH dedup AS (
-  WITH candidate_ids AS MATERIALIZED (
-    SELECT DISTINCT request_id
-    FROM ops_error_logs
-    WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
-  )
-  SELECT DISTINCT ON (COALESCE(NULLIF(request_id, ''), 'error:' || id::text))
-    date_trunc('minute', created_at) AS bucket_start,
+// minutes ($3) so candidate_ids never forces a full-history scan of ops_error_logs.
+//
+// 原 PG 实现是一条含数据修改 CTE 的复合语句（metric_rows/user_rows AS (INSERT ...)），
+// SQLite 不支持 CTE 内的 DML，拆成三条 INSERT，共享同一段 classified CTE 文本。
+// DISTINCT ON 改写为 ROW_NUMBER() 窗口取 rn=1。
+const channelMonitorV2ErrorClassifiedCTE = `
+WITH candidate_ids AS (
+  SELECT DISTINCT request_id
+  FROM ops_error_logs
+  WHERE created_at >= $1 AND created_at < $2 AND NULLIF(request_id, '') IS NOT NULL
+),
+candidates AS (
+  SELECT
+    strftime('%Y-%m-%d %H:%M:00', substr(created_at, 1, 19)) AS bucket_start,
     lower(COALESCE(NULLIF(TRIM(platform), ''), 'unknown')) AS platform,
     COALESCE(group_id, 0) AS group_id,
     COALESCE(NULLIF(TRIM(requested_model), ''), NULLIF(TRIM(model), ''), 'unknown') AS model,
     user_id, error_type, error_owner, COALESCE(status_code, 0) AS status_code,
     COALESCE(upstream_status_code, 0) AS upstream_status_code,
-    lower(CONCAT_WS(' ', error_type, error_source, error_message, upstream_error_message, upstream_error_detail, error_body)) AS text,
-    (CASE WHEN jsonb_typeof(upstream_errors) = 'array' THEN jsonb_array_length(upstream_errors) > 0 ELSE FALSE END
+    lower(trim(COALESCE(error_type, '') || ' ' || COALESCE(error_source, '') || ' ' ||
+      COALESCE(error_message, '') || ' ' || COALESCE(upstream_error_message, '') || ' ' ||
+      COALESCE(upstream_error_detail, '') || ' ' || COALESCE(error_body, ''))) AS text,
+    (CASE WHEN json_type(upstream_errors) = 'array' THEN json_array_length(upstream_errors) > 0 ELSE FALSE END
       OR error_owner = 'provider' OR upstream_status_code IS NOT NULL) AS upstream_affected,
-    CASE WHEN jsonb_typeof(upstream_errors) = 'array' THEN jsonb_array_length(upstream_errors) ELSE 0 END AS upstream_attempts
+    CASE WHEN json_type(upstream_errors) = 'array' THEN json_array_length(upstream_errors) ELSE 0 END AS upstream_attempts,
+    created_at, id,
+    COALESCE(NULLIF(request_id, ''), 'error:' || id) AS dedup_key
   FROM ops_error_logs current_error
   WHERE (
       (NULLIF(current_error.request_id, '') IS NULL AND current_error.created_at >= $1 AND current_error.created_at < $2)
       OR (
         current_error.request_id IN (SELECT request_id FROM candidate_ids)
-        AND current_error.created_at >= $1 - INTERVAL '90 minutes'
+        AND current_error.created_at >= $3
         AND current_error.created_at < $2
       )
     )
     AND NOT current_error.is_count_tokens
     AND (COALESCE(current_error.status_code, 0) >= 400 OR current_error.error_type = 'cyber_policy')
-  ORDER BY COALESCE(NULLIF(request_id, ''), 'error:' || id::text), created_at DESC, id DESC
+),
+dedup AS (
+  SELECT bucket_start, platform, group_id, model, user_id, error_type, error_owner,
+         status_code, upstream_status_code, text, upstream_affected, upstream_attempts
+  FROM (
+    SELECT candidates.*,
+           ROW_NUMBER() OVER (PARTITION BY dedup_key ORDER BY created_at DESC, id DESC) AS rn
+    FROM candidates
+  )
+  WHERE rn = 1
 ), classified AS (
   SELECT *, CASE
     -- Keep in lockstep with service.ClassifyChannelMonitorV2Error needles.
-    WHEN error_type = 'cyber_policy' OR text LIKE ANY(ARRAY['%content policy%','%content_policy%','%safety policy%','%moderation%','%blocked keyword%']) THEN 'content_policy'
-    WHEN status_code = 401 OR upstream_status_code = 401 OR text LIKE ANY(ARRAY['%unauthorized%','%invalid api key%','%invalid_api_key%','%authentication%','%api_key_disabled%']) THEN 'authentication'
-    WHEN text LIKE ANY(ARRAY['%context window%','%context length%','%maximum prompt length%','%too many tokens%','%max_tokens%']) THEN 'context_limit'
-    WHEN text LIKE ANY(ARRAY['%failed to deserialize%','%missing required parameter%','%invalid request%','%invalid_request%','%tool_choice%']) THEN 'invalid_request'
-    WHEN text LIKE ANY(ARRAY['%does not support the requested model%','%not supported by any configured account%','%model not supported%','%unsupported model%']) THEN 'model_unsupported'
-    WHEN text LIKE ANY(ARRAY['%group not allowed%','%group_not_allowed%','%group access%']) THEN 'group_access'
-    WHEN text LIKE ANY(ARRAY['%run out of credits%','%insufficient balance%','%insufficient quota%','%subscription%','%quota exceeded%','%billing hard limit%']) THEN 'quota_or_balance'
-    WHEN text LIKE ANY(ARRAY['%no available accounts%','%no healthy account%','%no healthy upstream account%','%failover budget exhausted%','%account pool%']) THEN 'account_pool_unavailable'
-    WHEN status_code = 429 OR upstream_status_code = 429 OR text LIKE ANY(ARRAY['%rate limit%','%rate_limit%','%high demand%','%overloaded%','%concurrency limit%','%capacity%']) THEN 'rate_or_capacity'
-    WHEN status_code IN (408,504) OR text LIKE ANY(ARRAY['%timeout%','%deadline exceeded%','%error code: 524%','%gateway time-out%','%gateway timeout%']) THEN 'timeout'
-    WHEN text LIKE ANY(ARRAY['%transport%','%stream_read_error%','%connection reset%','%connection refused%','%tls%','%http2%','%missing terminal event%','%unexpected eof%']) THEN 'transport_or_stream'
+    WHEN error_type = 'cyber_policy' OR text LIKE '%content policy%' OR text LIKE '%content_policy%' OR text LIKE '%safety policy%' OR text LIKE '%moderation%' OR text LIKE '%blocked keyword%' THEN 'content_policy'
+    WHEN status_code = 401 OR upstream_status_code = 401 OR text LIKE '%unauthorized%' OR text LIKE '%invalid api key%' OR text LIKE '%invalid_api_key%' OR text LIKE '%authentication%' OR text LIKE '%api_key_disabled%' THEN 'authentication'
+    WHEN text LIKE '%context window%' OR text LIKE '%context length%' OR text LIKE '%maximum prompt length%' OR text LIKE '%too many tokens%' OR text LIKE '%max_tokens%' THEN 'context_limit'
+    WHEN text LIKE '%failed to deserialize%' OR text LIKE '%missing required parameter%' OR text LIKE '%invalid request%' OR text LIKE '%invalid_request%' OR text LIKE '%tool_choice%' THEN 'invalid_request'
+    WHEN text LIKE '%does not support the requested model%' OR text LIKE '%not supported by any configured account%' OR text LIKE '%model not supported%' OR text LIKE '%unsupported model%' THEN 'model_unsupported'
+    WHEN text LIKE '%group not allowed%' OR text LIKE '%group_not_allowed%' OR text LIKE '%group access%' THEN 'group_access'
+    WHEN text LIKE '%run out of credits%' OR text LIKE '%insufficient balance%' OR text LIKE '%insufficient quota%' OR text LIKE '%subscription%' OR text LIKE '%quota exceeded%' OR text LIKE '%billing hard limit%' THEN 'quota_or_balance'
+    WHEN text LIKE '%no available accounts%' OR text LIKE '%no healthy account%' OR text LIKE '%no healthy upstream account%' OR text LIKE '%failover budget exhausted%' OR text LIKE '%account pool%' THEN 'account_pool_unavailable'
+    WHEN status_code = 429 OR upstream_status_code = 429 OR text LIKE '%rate limit%' OR text LIKE '%rate_limit%' OR text LIKE '%high demand%' OR text LIKE '%overloaded%' OR text LIKE '%concurrency limit%' OR text LIKE '%capacity%' THEN 'rate_or_capacity'
+    WHEN status_code IN (408,504) OR text LIKE '%timeout%' OR text LIKE '%deadline exceeded%' OR text LIKE '%error code: 524%' OR text LIKE '%gateway time-out%' OR text LIKE '%gateway timeout%' THEN 'timeout'
+    WHEN text LIKE '%transport%' OR text LIKE '%stream_read_error%' OR text LIKE '%connection reset%' OR text LIKE '%connection refused%' OR text LIKE '%tls%' OR text LIKE '%http2%' OR text LIKE '%missing terminal event%' OR text LIKE '%unexpected eof%' THEN 'transport_or_stream'
     WHEN status_code = 403 OR upstream_status_code = 403 THEN 'upstream_forbidden'
     WHEN status_code = 404 OR upstream_status_code = 404 THEN 'not_found'
-    WHEN status_code = 499 OR text LIKE ANY(ARRAY['%client cancelled%','%client canceled%','%context canceled%']) THEN 'client_cancelled'
+    WHEN status_code = 499 OR text LIKE '%client cancelled%' OR text LIKE '%client canceled%' OR text LIKE '%context canceled%' THEN 'client_cancelled'
     WHEN upstream_status_code >= 500 OR (error_owner = 'provider' AND status_code >= 500) THEN 'upstream_5xx'
     WHEN status_code >= 500 OR error_type = 'internal' OR error_owner = 'system' THEN 'internal'
     ELSE 'other' END AS category
   FROM dedup
   WHERE bucket_start >= $1 AND bucket_start < $2
-), metric_rows AS (
-  INSERT INTO channel_monitor_v2_metrics_1m (bucket_start, platform, group_id, model, error_requests, upstream_affected_requests, upstream_attempt_count, computed_at)
-  SELECT bucket_start, platform, group_id, model, COUNT(*), COUNT(*) FILTER (WHERE upstream_affected), SUM(upstream_attempts), NOW()
-  FROM classified GROUP BY 1,2,3,4
-  ON CONFLICT (bucket_start, platform, group_id, model) DO UPDATE SET
-    error_requests = EXCLUDED.error_requests, upstream_affected_requests = EXCLUDED.upstream_affected_requests,
-    upstream_attempt_count = EXCLUDED.upstream_attempt_count, computed_at = NOW()
-), user_rows AS (
-  INSERT INTO channel_monitor_v2_user_metrics_1m (bucket_start, platform, group_id, model, user_id, error_requests, computed_at)
-  SELECT bucket_start, platform, group_id, model, user_id, COUNT(*), NOW()
-  FROM classified WHERE user_id IS NOT NULL GROUP BY 1,2,3,4,5
-  ON CONFLICT (bucket_start, platform, group_id, model, user_id) DO UPDATE SET error_requests = EXCLUDED.error_requests, computed_at = NOW()
-)
+)`
+
+const channelMonitorV2ErrorMetricsUpsertSQL = channelMonitorV2ErrorClassifiedCTE + `
+INSERT INTO channel_monitor_v2_metrics_1m (bucket_start, platform, group_id, model, error_requests, upstream_affected_requests, upstream_attempt_count, computed_at)
+SELECT bucket_start, platform, group_id, model, COUNT(*), COUNT(*) FILTER (WHERE upstream_affected), SUM(upstream_attempts), CURRENT_TIMESTAMP
+FROM classified GROUP BY 1,2,3,4
+ON CONFLICT (bucket_start, platform, group_id, model) DO UPDATE SET
+  error_requests = EXCLUDED.error_requests, upstream_affected_requests = EXCLUDED.upstream_affected_requests,
+  upstream_attempt_count = EXCLUDED.upstream_attempt_count, computed_at = CURRENT_TIMESTAMP`
+
+const channelMonitorV2ErrorUserMetricsUpsertSQL = channelMonitorV2ErrorClassifiedCTE + `
+INSERT INTO channel_monitor_v2_user_metrics_1m (bucket_start, platform, group_id, model, user_id, error_requests, computed_at)
+SELECT bucket_start, platform, group_id, model, user_id, COUNT(*), CURRENT_TIMESTAMP
+FROM classified WHERE user_id IS NOT NULL GROUP BY 1,2,3,4,5
+ON CONFLICT (bucket_start, platform, group_id, model, user_id) DO UPDATE SET error_requests = EXCLUDED.error_requests, computed_at = CURRENT_TIMESTAMP`
+
+const channelMonitorV2ErrorCategoryUpsertSQL = channelMonitorV2ErrorClassifiedCTE + `
 INSERT INTO channel_monitor_v2_error_metrics_1m (bucket_start, platform, group_id, model, error_category, taxonomy_version, error_requests)
 SELECT bucket_start, platform, group_id, model, category, 1, COUNT(*) FROM classified GROUP BY 1,2,3,4,5
 ON CONFLICT (bucket_start, platform, group_id, model, error_category, taxonomy_version)
 DO UPDATE SET error_requests = EXCLUDED.error_requests`
 
-// Floor matches channelMonitorV2RetentionMax (90d). Keep the INTERVAL literal in
-// sync when changing channelMonitorV2RetentionRollup1d.
+// Floor matches channelMonitorV2RetentionMax (90d)，由 Go 侧以 $3 传入（now 截断到
+// 分钟再减去 channelMonitorV2RetentionRollup1d）。MIN/MAX 为 SQLite 多参数标量形式；
+// 所有参数均非 NULL，不存在 PG/SQLite 的 NULL 语义差异。
 //
 // Coverage starts track how far back recompute has walked ($1 = chunk start), not
 // "min(source_log.created_at)". Using global min(ops_error_logs) pins
@@ -323,21 +407,21 @@ VALUES (
   1,
   $1,
   $1,
-  $2, NOW(), $1, NOW()
+  $2, CURRENT_TIMESTAMP, $1, CURRENT_TIMESTAMP
 )
 ON CONFLICT (id) DO UPDATE SET
-  usage_coverage_start = GREATEST(
-    date_trunc('minute', NOW()) - INTERVAL '90 days',
-    LEAST(COALESCE(channel_monitor_v2_watermarks.usage_coverage_start, EXCLUDED.usage_coverage_start), EXCLUDED.usage_coverage_start)
+  usage_coverage_start = MAX(
+    $3,
+    MIN(COALESCE(channel_monitor_v2_watermarks.usage_coverage_start, EXCLUDED.usage_coverage_start), EXCLUDED.usage_coverage_start)
   ),
-  error_coverage_start = GREATEST(
-    date_trunc('minute', NOW()) - INTERVAL '90 days',
-    LEAST(COALESCE(channel_monitor_v2_watermarks.error_coverage_start, EXCLUDED.error_coverage_start), EXCLUDED.error_coverage_start)
+  error_coverage_start = MAX(
+    $3,
+    MIN(COALESCE(channel_monitor_v2_watermarks.error_coverage_start, EXCLUDED.error_coverage_start), EXCLUDED.error_coverage_start)
   ),
-  data_through = GREATEST(COALESCE(channel_monitor_v2_watermarks.data_through, EXCLUDED.data_through), EXCLUDED.data_through),
-  last_successful_at = NOW(),
-  backfill_cursor = LEAST(COALESCE(channel_monitor_v2_watermarks.backfill_cursor, EXCLUDED.backfill_cursor), EXCLUDED.backfill_cursor),
-  updated_at = NOW()`
+  data_through = MAX(COALESCE(channel_monitor_v2_watermarks.data_through, EXCLUDED.data_through), EXCLUDED.data_through),
+  last_successful_at = CURRENT_TIMESTAMP,
+  backfill_cursor = MIN(COALESCE(channel_monitor_v2_watermarks.backfill_cursor, EXCLUDED.backfill_cursor), EXCLUDED.backfill_cursor),
+  updated_at = CURRENT_TIMESTAMP`
 
 var channelMonitorV2FixedRollupSeconds = []int{300, 3600, 43200, 86400}
 
@@ -350,27 +434,31 @@ func (r *channelMonitorV2Repository) recomputeFixedRollups(ctx context.Context, 
 		if seconds >= 43200 && sameFixedRollupBucket(start, end, seconds) {
 			continue
 		}
-		interval := fmt.Sprintf("%d seconds", seconds)
+		// Go 侧计算对齐边界（替代原 date_bin($1::interval, ...)）：
+		// start_at = floor(start, seconds)；end_at = floor(end-1ns, seconds)+seconds。
+		interval := time.Duration(seconds) * time.Second
+		startAt := sqliteUTCTimeText(start.UTC().Truncate(interval))
+		endAt := sqliteUTCTimeText(end.UTC().Add(-time.Nanosecond).Truncate(interval).Add(interval))
 		for _, table := range []string{
 			"channel_monitor_v2_latency_histograms_rollup",
 			"channel_monitor_v2_error_metrics_rollup",
 			"channel_monitor_v2_user_metrics_rollup",
 			"channel_monitor_v2_metrics_rollup",
 		} {
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, table), interval, seconds, start, end); err != nil {
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(channelMonitorV2FixedRollupDeleteSQL, table), seconds, startAt, endAt); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2MetricsRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2MetricsRollupSQL, seconds, startAt, endAt); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 metrics %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2UserMetricsRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2UserMetricsRollupSQL, seconds, startAt, endAt); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 user metrics %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2HistogramRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2HistogramRollupSQL, seconds, startAt, endAt); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 histograms %ds: %w", seconds, err)
 		}
-		if _, err := tx.ExecContext(ctx, channelMonitorV2ErrorRollupSQL, interval, seconds, start, end); err != nil {
+		if _, err := tx.ExecContext(ctx, channelMonitorV2ErrorRollupSQL, seconds, startAt, endAt); err != nil {
 			return fmt.Errorf("roll up channel monitor v2 errors %ds: %w", seconds, err)
 		}
 	}
@@ -385,19 +473,14 @@ func sameFixedRollupBucket(start, end time.Time, seconds int) bool {
 	return start.Truncate(interval).Equal(end.Add(-time.Nanosecond).Truncate(interval))
 }
 
-const channelMonitorV2FixedRollupBoundsSQL = `
-WITH bounds AS (
-  SELECT
-    date_bin($1::interval, $3::timestamptz, TIMESTAMPTZ '1970-01-01') AS start_at,
-    date_bin($1::interval, $4::timestamptz - INTERVAL '1 microsecond', TIMESTAMPTZ '1970-01-01') + $1::interval AS end_at
-)`
-
-const channelMonitorV2FixedRollupDeleteSQL = channelMonitorV2FixedRollupBoundsSQL + `
+// rollup 边界由 Go 侧按固定秒数对齐后传入：$2 = 起始边界、$3 = 结束边界
+//（'YYYY-MM-DD HH:MM:SS' 文本，与本表 bucket_start 的写入格式一致），$1 = bucket 秒数。
+// 原 PG 的 date_bin($1::interval, ...) 对齐等价于 unixepoch 整除下取整。
+const channelMonitorV2FixedRollupDeleteSQL = `
 DELETE FROM %s
-USING bounds
-WHERE bucket_seconds = $2::integer
-  AND bucket_start >= bounds.start_at
-  AND bucket_start < bounds.end_at`
+WHERE bucket_seconds = $1
+  AND bucket_start >= $2
+  AND bucket_start < $3`
 
 const channelMonitorV2MetricsRollupSQL = `
 INSERT INTO channel_monitor_v2_metrics_rollup (
@@ -406,14 +489,13 @@ INSERT INTO channel_monitor_v2_metrics_rollup (
   cache_creation_tokens, cache_read_tokens, ttft_sum_ms, ttft_count, duration_sum_ms,
   duration_count, computed_at
 )
-` + channelMonitorV2FixedRollupBoundsSQL + `
-SELECT date_bin($1::interval, m.bucket_start, TIMESTAMPTZ '1970-01-01'), $2::integer,
+SELECT datetime(unixepoch(substr(m.bucket_start, 1, 19)) / $1 * $1, 'unixepoch'), $1,
        platform, group_id, model, SUM(success_requests), SUM(error_requests),
        SUM(upstream_affected_requests), SUM(upstream_attempt_count), SUM(input_tokens),
        SUM(output_tokens), SUM(cache_creation_tokens), SUM(cache_read_tokens),
-       SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), NOW()
-FROM channel_monitor_v2_metrics_1m m, bounds
-WHERE m.bucket_start >= bounds.start_at AND m.bucket_start < bounds.end_at
+       SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), CURRENT_TIMESTAMP
+FROM channel_monitor_v2_metrics_1m m
+WHERE m.bucket_start >= $2 AND m.bucket_start < $3
 GROUP BY 1, 2, 3, 4, 5`
 
 const channelMonitorV2UserMetricsRollupSQL = `
@@ -422,33 +504,30 @@ INSERT INTO channel_monitor_v2_user_metrics_rollup (
   error_requests, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
   ttft_sum_ms, ttft_count, duration_sum_ms, duration_count, computed_at
 )
-` + channelMonitorV2FixedRollupBoundsSQL + `
-SELECT date_bin($1::interval, m.bucket_start, TIMESTAMPTZ '1970-01-01'), $2::integer,
+SELECT datetime(unixepoch(substr(m.bucket_start, 1, 19)) / $1 * $1, 'unixepoch'), $1,
        platform, group_id, model, user_id, SUM(success_requests), SUM(error_requests),
        SUM(input_tokens), SUM(output_tokens), SUM(cache_creation_tokens), SUM(cache_read_tokens),
-       SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), NOW()
-FROM channel_monitor_v2_user_metrics_1m m, bounds
-WHERE m.bucket_start >= bounds.start_at AND m.bucket_start < bounds.end_at
+       SUM(ttft_sum_ms), SUM(ttft_count), SUM(duration_sum_ms), SUM(duration_count), CURRENT_TIMESTAMP
+FROM channel_monitor_v2_user_metrics_1m m
+WHERE m.bucket_start >= $2 AND m.bucket_start < $3
 GROUP BY 1, 2, 3, 4, 5, 6`
 
 const channelMonitorV2HistogramRollupSQL = `
 INSERT INTO channel_monitor_v2_latency_histograms_rollup (
   bucket_start, bucket_seconds, platform, group_id, model, user_id, metric, upper_bound_ms, sample_count
 )
-` + channelMonitorV2FixedRollupBoundsSQL + `
-SELECT date_bin($1::interval, h.bucket_start, TIMESTAMPTZ '1970-01-01'), $2::integer,
+SELECT datetime(unixepoch(substr(h.bucket_start, 1, 19)) / $1 * $1, 'unixepoch'), $1,
        platform, group_id, model, user_id, metric, upper_bound_ms, SUM(sample_count)
-FROM channel_monitor_v2_latency_histograms_1m h, bounds
-WHERE h.bucket_start >= bounds.start_at AND h.bucket_start < bounds.end_at
+FROM channel_monitor_v2_latency_histograms_1m h
+WHERE h.bucket_start >= $2 AND h.bucket_start < $3
 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8`
 
 const channelMonitorV2ErrorRollupSQL = `
 INSERT INTO channel_monitor_v2_error_metrics_rollup (
   bucket_start, bucket_seconds, platform, group_id, model, error_category, taxonomy_version, error_requests
 )
-` + channelMonitorV2FixedRollupBoundsSQL + `
-SELECT date_bin($1::interval, e.bucket_start, TIMESTAMPTZ '1970-01-01'), $2::integer,
+SELECT datetime(unixepoch(substr(e.bucket_start, 1, 19)) / $1 * $1, 'unixepoch'), $1,
        platform, group_id, model, error_category, taxonomy_version, SUM(error_requests)
-FROM channel_monitor_v2_error_metrics_1m e, bounds
-WHERE e.bucket_start >= bounds.start_at AND e.bucket_start < bounds.end_at
+FROM channel_monitor_v2_error_metrics_1m e
+WHERE e.bucket_start >= $2 AND e.bucket_start < $3
 GROUP BY 1, 2, 3, 4, 5, 6, 7`

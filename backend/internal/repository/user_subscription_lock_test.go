@@ -39,5 +39,6 @@ func TestUserSubscriptionGetByIDForUpdateLocksRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(7), sub.ID)
 	require.NoError(t, mock.ExpectationsWereMet())
-	require.Contains(t, strings.ToUpper(normalizeSQLWhitespace(capturedSQL)), "FOR UPDATE")
+	// SQLite 单写者串行化，无需 FOR UPDATE 行锁；查询不应再带该子句。
+	require.NotContains(t, strings.ToUpper(normalizeSQLWhitespace(capturedSQL)), "FOR UPDATE")
 }

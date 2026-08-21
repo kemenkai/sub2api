@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/lib/pq"
 )
 
 type channelMonitorV2Repository struct{ db *sql.DB }
@@ -19,17 +19,123 @@ func NewChannelMonitorV2Repository(db *sql.DB) service.ChannelMonitorV2Repositor
 	return &channelMonitorV2Repository{db: db}
 }
 
+// sqliteUTCTimeText 把时间格式化为 SQLite 日期函数可读写的 'YYYY-MM-DD HH:MM:SS'
+// UTC 文本，用于与本仓库 strftime/datetime 生成的 bucket 文本列比较。
+func sqliteUTCTimeText(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05")
+}
+
+// encodePGTextArray / decodePGTextArray 编解码 PG text[] 字面量（'{...}'）。
+// channel_monitor_v2_config 的 group_ids / ignored_error_categories 在 SQLite 下
+// 以 TEXT 存储该字面量（schema_bootstrap 默认值即为 '{}'），沿用原编码保持兼容。
+func encodePGTextArray(values []string) string {
+	if len(values) == 0 {
+		return "{}"
+	}
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, v := range values {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('"')
+		for _, c := range v {
+			if c == '"' || c == '\\' {
+				sb.WriteByte('\\')
+			}
+			sb.WriteRune(c)
+		}
+		sb.WriteByte('"')
+	}
+	sb.WriteByte('}')
+	return sb.String()
+}
+
+func decodePGTextArray(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" {
+		return []string{}, nil
+	}
+	if !strings.HasPrefix(raw, "{") || !strings.HasSuffix(raw, "}") {
+		return nil, fmt.Errorf("invalid pg array literal: %q", raw)
+	}
+	body := raw[1 : len(raw)-1]
+	out := []string{}
+	var cur strings.Builder
+	inQuotes := false
+	escaped := false
+	hasElem := false
+	flush := func() {
+		out = append(out, cur.String())
+		cur.Reset()
+		hasElem = false
+	}
+	for _, c := range body {
+		switch {
+		case escaped:
+			cur.WriteRune(c)
+			escaped = false
+		case c == '\\' && inQuotes:
+			escaped = true
+		case c == '"':
+			inQuotes = !inQuotes
+			hasElem = true
+		case c == ',' && !inQuotes:
+			flush()
+		default:
+			cur.WriteRune(c)
+			hasElem = true
+		}
+	}
+	if hasElem || cur.Len() > 0 {
+		flush()
+	}
+	return out, nil
+}
+
+func encodePGInt64Array(values []int64) string {
+	if len(values) == 0 {
+		return "{}"
+	}
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		parts = append(parts, strconv.FormatInt(v, 10))
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+func decodePGInt64Array(raw string) ([]int64, error) {
+	texts, err := decodePGTextArray(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int64, 0, len(texts))
+	for _, t := range texts {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		v, err := strconv.ParseInt(t, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pg int8 array element %q: %w", t, err)
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
 func (r *channelMonitorV2Repository) GetConfig(ctx context.Context) (*service.ChannelMonitorV2Config, error) {
 	var cfg service.ChannelMonitorV2Config
 	var platforms, thresholds []byte
+	var groupIDsRaw, ignoredRaw string
 	err := r.db.QueryRowContext(ctx, `
 		SELECT version, enabled, refresh_interval_seconds, platforms, group_ids,
 		       COALESCE(ignored_error_categories, '{}'),
-		       COALESCE(health_thresholds, '{}'::jsonb),
+		       COALESCE(health_thresholds, '{}'),
 		       updated_at, updated_by
 		FROM channel_monitor_v2_config WHERE id = 1`).Scan(
 		&cfg.Version, &cfg.Enabled, &cfg.RefreshIntervalSeconds, &platforms,
-		pq.Array(&cfg.GroupIDs), pq.Array(&cfg.IgnoredErrorCategories),
+		&groupIDsRaw, &ignoredRaw,
 		&thresholds,
 		&cfg.UpdatedAt, &cfg.UpdatedBy,
 	)
@@ -38,6 +144,12 @@ func (r *channelMonitorV2Repository) GetConfig(ctx context.Context) (*service.Ch
 	}
 	if err := json.Unmarshal(platforms, &cfg.Platforms); err != nil {
 		return nil, fmt.Errorf("decode channel monitor v2 platforms: %w", err)
+	}
+	if cfg.GroupIDs, err = decodePGInt64Array(groupIDsRaw); err != nil {
+		return nil, fmt.Errorf("decode channel monitor v2 group_ids: %w", err)
+	}
+	if cfg.IgnoredErrorCategories, err = decodePGTextArray(ignoredRaw); err != nil {
+		return nil, fmt.Errorf("decode channel monitor v2 ignored_error_categories: %w", err)
 	}
 	if cfg.IgnoredErrorCategories == nil {
 		cfg.IgnoredErrorCategories = []string{}
@@ -65,20 +177,21 @@ func (r *channelMonitorV2Repository) UpdateConfig(ctx context.Context, cfg servi
 	}
 	var updated service.ChannelMonitorV2Config
 	var raw, rawThresholds []byte
+	var updatedGroupIDsRaw, updatedIgnoredRaw string
 	err = r.db.QueryRowContext(ctx, `
 		UPDATE channel_monitor_v2_config
 		SET version = version + 1, enabled = $1, refresh_interval_seconds = $2,
 		    platforms = $3, group_ids = $4, ignored_error_categories = $5,
-		    health_thresholds = $6, updated_by = $7, updated_at = NOW()
+		    health_thresholds = $6, updated_by = $7, updated_at = CURRENT_TIMESTAMP
 		WHERE id = 1 AND version = $8
 		RETURNING version, enabled, refresh_interval_seconds, platforms, group_ids,
 		          COALESCE(ignored_error_categories, '{}'),
-		          COALESCE(health_thresholds, '{}'::jsonb),
+		          COALESCE(health_thresholds, '{}'),
 		          updated_at, updated_by`,
-		cfg.Enabled, cfg.RefreshIntervalSeconds, platforms, pq.Array(cfg.GroupIDs),
-		pq.Array(cfg.IgnoredErrorCategories), thresholds, cfg.UpdatedBy, expectedVersion,
+		cfg.Enabled, cfg.RefreshIntervalSeconds, platforms, encodePGInt64Array(cfg.GroupIDs),
+		encodePGTextArray(cfg.IgnoredErrorCategories), thresholds, cfg.UpdatedBy, expectedVersion,
 	).Scan(&updated.Version, &updated.Enabled, &updated.RefreshIntervalSeconds, &raw,
-		pq.Array(&updated.GroupIDs), pq.Array(&updated.IgnoredErrorCategories),
+		&updatedGroupIDsRaw, &updatedIgnoredRaw,
 		&rawThresholds,
 		&updated.UpdatedAt, &updated.UpdatedBy)
 	if err == sql.ErrNoRows {
@@ -89,6 +202,12 @@ func (r *channelMonitorV2Repository) UpdateConfig(ctx context.Context, cfg servi
 	}
 	if err := json.Unmarshal(raw, &updated.Platforms); err != nil {
 		return nil, err
+	}
+	if updated.GroupIDs, err = decodePGInt64Array(updatedGroupIDsRaw); err != nil {
+		return nil, fmt.Errorf("decode channel monitor v2 group_ids: %w", err)
+	}
+	if updated.IgnoredErrorCategories, err = decodePGTextArray(updatedIgnoredRaw); err != nil {
+		return nil, fmt.Errorf("decode channel monitor v2 ignored_error_categories: %w", err)
 	}
 	if updated.IgnoredErrorCategories == nil {
 		updated.IgnoredErrorCategories = []string{}
@@ -619,7 +738,9 @@ func (r *channelMonitorV2Repository) loadChannelMonitorV2GroupInfo(ctx context.C
 	if len(groupIDs) == 0 {
 		return out, nil
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id, COALESCE(name, ''), lower(COALESCE(NULLIF(TRIM(platform), ''), 'unknown')) FROM groups WHERE id = ANY($1) AND deleted_at IS NULL AND status = 'active'`, pq.Array(groupIDs))
+	args := make([]any, 0, len(groupIDs))
+	inList := opsAppendInt64s(&args, groupIDs)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, COALESCE(name, ''), lower(COALESCE(NULLIF(TRIM(platform), ''), 'unknown')) FROM groups WHERE id IN (`+inList+`) AND deleted_at IS NULL AND status = 'active'`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -718,8 +839,7 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 		platforms = intersectStrings(platforms, filter.Platforms)
 	}
 	if len(platforms) > 0 {
-		args = append(args, pq.Array(platforms))
-		conditions = append(conditions, fmt.Sprintf("lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) = ANY($%d)", len(args)))
+		conditions = append(conditions, "lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) IN ("+opsAppendStrings(&args, platforms)+")")
 	} else {
 		conditions = append(conditions, "FALSE")
 	}
@@ -736,8 +856,7 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 	if groupScopeEmpty {
 		conditions = append(conditions, "FALSE")
 	} else if len(groups) > 0 {
-		args = append(args, pq.Array(groups))
-		conditions = append(conditions, fmt.Sprintf("COALESCE(current_error.group_id, 0) = ANY($%d)", len(args)))
+		conditions = append(conditions, "COALESCE(current_error.group_id, 0) IN ("+opsAppendInt64s(&args, groups)+")")
 	}
 	query := `SELECT
 			lower(COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')) AS platform,
@@ -748,7 +867,7 @@ func (r *channelMonitorV2Repository) loadErrorDetails(ctx context.Context, filte
 			COALESCE(current_error.error_source, '') AS error_source,
 			COALESCE(current_error.status_code, 0) AS status_code,
 			COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
-			LEFT(COALESCE(NULLIF(current_error.upstream_error_message, ''), NULLIF(current_error.error_message, ''), NULLIF(current_error.upstream_error_detail, ''), NULLIF(current_error.error_body, ''), current_error.error_type, ''), 600) AS message,
+			substr(COALESCE(NULLIF(current_error.upstream_error_message, ''), NULLIF(current_error.error_message, ''), NULLIF(current_error.upstream_error_detail, ''), NULLIF(current_error.error_body, ''), current_error.error_type, ''), 1, 600) AS message,
 			COUNT(*) AS count
 		FROM ops_error_logs current_error
 		WHERE ` + strings.Join(conditions, " AND ") + `
@@ -911,9 +1030,9 @@ func (r *channelMonitorV2Repository) loadFacts(ctx context.Context, filter servi
 			bucketExpr = "m.bucket_start"
 			group = bucketExpr + "," + group
 		} else {
-			args = append([]any{fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds()))}, args...)
+			args = append([]any{int(filter.Bucket.Seconds())}, args...)
 			where = shiftSQLPlaceholders(where, 1)
-			bucketExpr = "date_bin($1::interval,m.bucket_start,TIMESTAMPTZ '1970-01-01')"
+			bucketExpr = "datetime(unixepoch(substr(m.bucket_start,1,19)) / $1 * $1, 'unixepoch')"
 			group = bucketExpr + "," + group
 		}
 	}
@@ -952,10 +1071,10 @@ func (r *channelMonitorV2Repository) loadHistograms(ctx context.Context, filter 
 			group = bucketExpr + "," + group
 		} else {
 			oldArgs := args
-			args = []any{fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds()))}
+			args = []any{int(filter.Bucket.Seconds())}
 			args = append(args, oldArgs...)
 			where = shiftSQLPlaceholders(where, 1)
-			bucketExpr = "date_bin($1::interval,h.bucket_start,TIMESTAMPTZ '1970-01-01')"
+			bucketExpr = "datetime(unixepoch(substr(h.bucket_start,1,19)) / $1 * $1, 'unixepoch')"
 			group = bucketExpr + "," + group
 		}
 	}
@@ -1124,15 +1243,17 @@ func channelMonitorV2WhereWithRollup(filter service.ChannelMonitorV2Filter, cfg 
 }
 
 func channelMonitorV2Where(filter service.ChannelMonitorV2Filter, cfg service.ChannelMonitorV2Config, alias string) (string, []any) {
+	// v2 聚合表的 bucket_start 由聚合 SQL 以 strftime/datetime 文本（'YYYY-MM-DD HH:MM:SS'）
+	// 写入，比较参数必须用同格式文本（直接传 time.Time 会被驱动绑定为带 ' +0000 UTC'
+	// 后缀的格式，边界比较会错位）。
 	conditions := []string{alias + ".bucket_start >= $1", alias + ".bucket_start < $2"}
-	args := []any{filter.Start, filter.End}
+	args := []any{sqliteUTCTimeText(filter.Start), sqliteUTCTimeText(filter.End)}
 	platforms := channelMonitorV2EnabledPlatforms(cfg)
 	if len(filter.Platforms) > 0 {
 		platforms = intersectStrings(platforms, filter.Platforms)
 	}
 	if len(platforms) > 0 {
-		args = append(args, pq.Array(platforms))
-		conditions = append(conditions, fmt.Sprintf("%s.platform = ANY($%d)", alias, len(args)))
+		conditions = append(conditions, fmt.Sprintf("%s.platform IN (%s)", alias, opsAppendStrings(&args, platforms)))
 	} else {
 		conditions = append(conditions, "FALSE")
 	}
@@ -1149,8 +1270,7 @@ func channelMonitorV2Where(filter service.ChannelMonitorV2Filter, cfg service.Ch
 	if groupScopeEmpty {
 		conditions = append(conditions, "FALSE")
 	} else if len(groups) > 0 {
-		args = append(args, pq.Array(groups))
-		conditions = append(conditions, fmt.Sprintf("%s.group_id = ANY($%d)", alias, len(args)))
+		conditions = append(conditions, fmt.Sprintf("%s.group_id IN (%s)", alias, opsAppendInt64s(&args, groups)))
 	}
 	return "WHERE " + strings.Join(conditions, " AND "), args
 }
@@ -1415,20 +1535,20 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCounts(
 	bucketExpr := "e.bucket_start"
 	groupBy := "e.bucket_start, e.platform, e.model"
 	if filter.Bucket > 0 && bucketSeconds == 0 {
-		args = append([]any{fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds()))}, args...)
+		args = append([]any{int(filter.Bucket.Seconds())}, args...)
 		where = shiftSQLPlaceholders(where, 1)
-		bucketExpr = "date_bin($1::interval,e.bucket_start,TIMESTAMPTZ '1970-01-01')"
+		bucketExpr = "datetime(unixepoch(substr(e.bucket_start,1,19)) / $1 * $1, 'unixepoch')"
 		groupBy = bucketExpr + ", e.platform, e.model"
 	}
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
-	catIdx := len(args) - 1
+	args = append(args, service.ChannelMonitorV2TaxonomyVersion)
 	taxIdx := len(args)
+	catIN := opsAppendStrings(&args, cfg.IgnoredErrorCategories)
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category IN (%s) AND e.taxonomy_version = $%d
 		 GROUP BY %s`,
-		bucketExpr, where, catIdx, taxIdx, groupBy,
+		bucketExpr, where, catIN, taxIdx, groupBy,
 	)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1463,15 +1583,15 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByPlatformModel(
 		return byPM, 0, nil
 	}
 	where, args, _ := channelMonitorV2WhereWithRollup(filter, cfg, "e")
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
-	catIdx := len(args) - 1
+	args = append(args, service.ChannelMonitorV2TaxonomyVersion)
 	taxIdx := len(args)
+	catIN := opsAppendStrings(&args, cfg.IgnoredErrorCategories)
 	query := fmt.Sprintf(
 		`SELECT e.platform, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category IN (%s) AND e.taxonomy_version = $%d
 		 GROUP BY e.platform, e.model`,
-		where, catIdx, taxIdx,
+		where, catIN, taxIdx,
 	)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1511,20 +1631,20 @@ func (r *channelMonitorV2Repository) loadIgnoredErrorCountsByMatrixKey(
 	bucketExpr := "e.bucket_start"
 	groupSQL := "e.bucket_start, e.platform, e.group_id, e.model"
 	if filter.Bucket > 0 && bucketSeconds == 0 {
-		args = append([]any{fmt.Sprintf("%d seconds", int(filter.Bucket.Seconds()))}, args...)
+		args = append([]any{int(filter.Bucket.Seconds())}, args...)
 		where = shiftSQLPlaceholders(where, 1)
-		bucketExpr = "date_bin($1::interval,e.bucket_start,TIMESTAMPTZ '1970-01-01')"
+		bucketExpr = "datetime(unixepoch(substr(e.bucket_start,1,19)) / $1 * $1, 'unixepoch')"
 		groupSQL = bucketExpr + ", e.platform, e.group_id, e.model"
 	}
-	args = append(args, pq.Array(cfg.IgnoredErrorCategories), service.ChannelMonitorV2TaxonomyVersion)
-	catIdx := len(args) - 1
+	args = append(args, service.ChannelMonitorV2TaxonomyVersion)
 	taxIdx := len(args)
+	catIN := opsAppendStrings(&args, cfg.IgnoredErrorCategories)
 	query := fmt.Sprintf(
 		`SELECT %s, e.platform, e.group_id, e.model, SUM(e.error_requests)
 		 FROM `+channelMonitorV2ErrorMetricsTable(filter)+` e %s
-		 AND e.error_category = ANY($%d) AND e.taxonomy_version = $%d
+		 AND e.error_category IN (%s) AND e.taxonomy_version = $%d
 		 GROUP BY %s`,
-		bucketExpr, where, catIdx, taxIdx, groupSQL,
+		bucketExpr, where, catIN, taxIdx, groupSQL,
 	)
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -19,14 +19,12 @@ func cliValidateHostname(host string) bool {
 	return validHost.MatchString(host) && len(host) <= 253
 }
 
-func cliValidateDBName(name string) bool {
-	validName := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
-	return validName.MatchString(name) && len(name) <= 63
-}
-
-func cliValidateUsername(name string) bool {
-	validName := regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
-	return validName.MatchString(name) && len(name) <= 63
+func cliValidateDBPath(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" || len(path) > 512 {
+		return false
+	}
+	return !strings.ContainsAny(path, "\x00\n\r")
 }
 
 func cliValidateEmail(email string) bool {
@@ -36,13 +34,6 @@ func cliValidateEmail(email string) bool {
 
 func cliValidatePort(port int) bool {
 	return port > 0 && port <= 65535
-}
-
-func cliValidateSSLMode(mode string) bool {
-	validModes := map[string]bool{
-		"disable": true, "require": true, "verify-ca": true, "verify-full": true,
-	}
-	return validModes[mode]
 }
 
 // RunCLI runs the CLI setup wizard
@@ -67,95 +58,21 @@ func RunCLI() error {
 	}
 
 	// Database configuration with validation
-	fmt.Println("── Database Configuration ──")
+	fmt.Println("── Database Configuration (SQLite) ──")
 
 	for {
-		cfg.Database.Host = promptString(reader, "PostgreSQL Host", "localhost")
-		if cliValidateHostname(cfg.Database.Host) {
+		cfg.Database.Path = promptString(reader, "SQLite Database Path", defaultSQLitePath)
+		if cliValidateDBPath(cfg.Database.Path) {
 			break
 		}
-		fmt.Println("  Invalid hostname format. Use alphanumeric, dots, hyphens only.")
-	}
-
-	for {
-		cfg.Database.Port = promptInt(reader, "PostgreSQL Port", 5432)
-		if cliValidatePort(cfg.Database.Port) {
-			break
-		}
-		fmt.Println("  Invalid port. Must be between 1 and 65535.")
-	}
-
-	for {
-		cfg.Database.User = promptString(reader, "PostgreSQL User", "postgres")
-		if cliValidateUsername(cfg.Database.User) {
-			break
-		}
-		fmt.Println("  Invalid username. Use alphanumeric and underscores only.")
-	}
-
-	cfg.Database.Password = promptPassword("PostgreSQL Password")
-
-	for {
-		cfg.Database.DBName = promptString(reader, "Database Name", "sub2api")
-		if cliValidateDBName(cfg.Database.DBName) {
-			break
-		}
-		fmt.Println("  Invalid database name. Start with letter, use alphanumeric and underscores.")
-	}
-
-	for {
-		cfg.Database.SSLMode = promptString(reader, "SSL Mode", "disable")
-		if cliValidateSSLMode(cfg.Database.SSLMode) {
-			break
-		}
-		fmt.Println("  Invalid SSL mode. Use: disable, require, verify-ca, or verify-full.")
+		fmt.Println("  Invalid database path.")
 	}
 
 	fmt.Println()
-	fmt.Print("Testing database connection... ")
+	fmt.Print("Checking database path... ")
 	if err := TestDatabaseConnection(&cfg.Database); err != nil {
 		fmt.Println("FAILED")
-		return fmt.Errorf("database connection failed: %w", err)
-	}
-	fmt.Println("OK")
-
-	// Redis configuration with validation
-	fmt.Println()
-	fmt.Println("── Redis Configuration ──")
-
-	for {
-		cfg.Redis.Host = promptString(reader, "Redis Host", "localhost")
-		if cliValidateHostname(cfg.Redis.Host) {
-			break
-		}
-		fmt.Println("  Invalid hostname format. Use alphanumeric, dots, hyphens only.")
-	}
-
-	for {
-		cfg.Redis.Port = promptInt(reader, "Redis Port", 6379)
-		if cliValidatePort(cfg.Redis.Port) {
-			break
-		}
-		fmt.Println("  Invalid port. Must be between 1 and 65535.")
-	}
-
-	cfg.Redis.Password = promptPassword("Redis Password (optional)")
-
-	for {
-		cfg.Redis.DB = promptInt(reader, "Redis DB", 0)
-		if cfg.Redis.DB >= 0 && cfg.Redis.DB <= 15 {
-			break
-		}
-		fmt.Println("  Invalid Redis DB. Must be between 0 and 15.")
-	}
-
-	cfg.Redis.EnableTLS = promptConfirm(reader, "Enable Redis TLS?")
-
-	fmt.Println()
-	fmt.Print("Testing Redis connection... ")
-	if err := TestRedisConnection(&cfg.Redis); err != nil {
-		fmt.Println("FAILED")
-		return fmt.Errorf("redis connection failed: %w", err)
+		return fmt.Errorf("database check failed: %w", err)
 	}
 	fmt.Println("OK")
 
@@ -205,9 +122,7 @@ func RunCLI() error {
 	// Confirm and install
 	fmt.Println()
 	fmt.Println("── Configuration Summary ──")
-	fmt.Printf("Database: %s@%s:%d/%s\n", cfg.Database.User, cfg.Database.Host, cfg.Database.Port, cfg.Database.DBName)
-	fmt.Printf("Redis: %s:%d\n", cfg.Redis.Host, cfg.Redis.Port)
-	fmt.Printf("Redis TLS: %s\n", map[bool]string{true: "enabled", false: "disabled"}[cfg.Redis.EnableTLS])
+	fmt.Printf("Database: %s (SQLite)\n", cfg.Database.Path)
 	fmt.Printf("Admin: %s\n", cfg.Admin.Email)
 	fmt.Printf("Server: :%d\n", cfg.Server.Port)
 	fmt.Println()

@@ -28,7 +28,7 @@ func (s *GroupRepoSuite) TestListWithAccountCountSort_AttachesActiveCount() {
 	}
 	link := func(accountID, groupID int64, priority int) {
 		_, err := s.tx.ExecContext(s.ctx,
-			"INSERT INTO account_groups (account_id, group_id, priority, created_at) VALUES ($1, $2, $3, NOW())",
+			"INSERT INTO account_groups (account_id, group_id, priority, created_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP)",
 			accountID, groupID, priority)
 		s.Require().NoError(err)
 	}

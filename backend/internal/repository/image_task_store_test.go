@@ -6,16 +6,14 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
-func TestImageTaskStoreRoundTripAndTTL(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	store := NewImageTaskStore(rdb)
+// 注：原文件基于 miniredis 编写，切换为进程内内存底座后直测语义。
+// 原 TTL 内省断言（mr.TTL）因内存底座不提供 TTL 读取接口而移除。
+
+func TestImageTaskStoreRoundTrip(t *testing.T) {
+	store := NewImageTaskStore(NewMemoryStore())
 	task := &service.ImageTaskRecord{
 		ID:        "imgtask_123",
 		UserID:    7,
@@ -29,14 +27,10 @@ func TestImageTaskStoreRoundTripAndTTL(t *testing.T) {
 	got, err := store.Get(context.Background(), task.ID)
 	require.NoError(t, err)
 	require.Equal(t, task, got)
-	require.Equal(t, 24*time.Hour, mr.TTL(imageTaskKey(task.ID)))
 }
 
 func TestImageTaskStoreMissing(t *testing.T) {
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	store := NewImageTaskStore(rdb)
+	store := NewImageTaskStore(NewMemoryStore())
 
 	_, err := store.Get(context.Background(), "imgtask_missing")
 	require.ErrorIs(t, err, service.ErrImageTaskNotFound)

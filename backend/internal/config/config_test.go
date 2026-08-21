@@ -72,15 +72,6 @@ func TestLoadServerTimingConfig(t *testing.T) {
 	})
 }
 
-func TestLoadRedisUsernameFromEnvironment(t *testing.T) {
-	resetViperWithJWTSecret(t)
-	t.Setenv("REDIS_USERNAME", "app-user")
-
-	cfg, err := Load()
-	require.NoError(t, err)
-	require.Equal(t, "app-user", cfg.Redis.Username)
-}
-
 func TestLoadHTTPIngressSafetyDefaults(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	cfg, err := Load()
@@ -863,7 +854,7 @@ func TestLoadJWTAccessTokenExpireMinutesFromEnv(t *testing.T) {
 	}
 }
 
-func TestLoadDefaultDatabaseSSLMode(t *testing.T) {
+func TestLoadDefaultDatabasePath(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
 	cfg, err := Load()
@@ -871,8 +862,8 @@ func TestLoadDefaultDatabaseSSLMode(t *testing.T) {
 		t.Fatalf("Load() error: %v", err)
 	}
 
-	if cfg.Database.SSLMode != "prefer" {
-		t.Fatalf("Database.SSLMode = %q, want %q", cfg.Database.SSLMode, "prefer")
+	if cfg.Database.Path != "./data/sub2api.db" {
+		t.Fatalf("Database.Path = %q, want %q", cfg.Database.Path, "./data/sub2api.db")
 	}
 }
 
@@ -1219,39 +1210,9 @@ func TestConfigAddressHelpers(t *testing.T) {
 		t.Fatalf("ServerConfig.Address() = %q", server.Address())
 	}
 
-	dbCfg := DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "postgres",
-		Password: "",
-		DBName:   "sub2api",
-		SSLMode:  "disable",
-	}
-	if !strings.Contains(dbCfg.DSN(), "password=") {
-	} else {
-		t.Fatalf("DatabaseConfig.DSN() should not include password when empty")
-	}
-
-	dbCfg.Password = "secret"
-	if !strings.Contains(dbCfg.DSN(), "password=secret") {
-		t.Fatalf("DatabaseConfig.DSN() missing password")
-	}
-
-	dbCfg.Password = ""
-	if strings.Contains(dbCfg.DSNWithTimezone("UTC"), "password=") {
-		t.Fatalf("DatabaseConfig.DSNWithTimezone() should omit password when empty")
-	}
-
-	if !strings.Contains(dbCfg.DSNWithTimezone(""), "TimeZone=Asia/Shanghai") {
-		t.Fatalf("DatabaseConfig.DSNWithTimezone() should use default timezone")
-	}
-	if !strings.Contains(dbCfg.DSNWithTimezone("UTC"), "TimeZone=UTC") {
-		t.Fatalf("DatabaseConfig.DSNWithTimezone() should use provided timezone")
-	}
-
-	redis := RedisConfig{Host: "redis", Port: 6379}
-	if redis.Address() != "redis:6379" {
-		t.Fatalf("RedisConfig.Address() = %q", redis.Address())
+	dbCfg := DatabaseConfig{Path: "./data/sub2api.db"}
+	if dbCfg.Path != "./data/sub2api.db" {
+		t.Fatalf("DatabaseConfig.Path = %q", dbCfg.Path)
 	}
 }
 
@@ -1462,24 +1423,6 @@ func TestGenerateJWTSecretWithLength(t *testing.T) {
 	}
 }
 
-func TestDatabaseDSNWithTimezone_WithPassword(t *testing.T) {
-	d := &DatabaseConfig{
-		Host:     "localhost",
-		Port:     5432,
-		User:     "u",
-		Password: "p",
-		DBName:   "db",
-		SSLMode:  "prefer",
-	}
-	got := d.DSNWithTimezone("UTC")
-	if !strings.Contains(got, "password=p") {
-		t.Fatalf("DSNWithTimezone should include password: %q", got)
-	}
-	if !strings.Contains(got, "TimeZone=UTC") {
-		t.Fatalf("DSNWithTimezone should include TimeZone=UTC: %q", got)
-	}
-}
-
 func TestValidateAbsoluteHTTPURLMissingHost(t *testing.T) {
 	if err := ValidateAbsoluteHTTPURL("https://"); err == nil {
 		t.Fatalf("ValidateAbsoluteHTTPURL should reject missing host")
@@ -1674,44 +1617,9 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "billing.minimum_balance_reserve",
 		},
 		{
-			name:    "database max open conns",
-			mutate:  func(c *Config) { c.Database.MaxOpenConns = 0 },
-			wantErr: "database.max_open_conns",
-		},
-		{
-			name:    "database max lifetime",
-			mutate:  func(c *Config) { c.Database.ConnMaxLifetimeMinutes = -1 },
-			wantErr: "database.conn_max_lifetime_minutes",
-		},
-		{
-			name:    "database idle exceeds open",
-			mutate:  func(c *Config) { c.Database.MaxIdleConns = c.Database.MaxOpenConns + 1 },
-			wantErr: "database.max_idle_conns cannot exceed",
-		},
-		{
-			name:    "redis dial timeout",
-			mutate:  func(c *Config) { c.Redis.DialTimeoutSeconds = 0 },
-			wantErr: "redis.dial_timeout_seconds",
-		},
-		{
-			name:    "redis read timeout",
-			mutate:  func(c *Config) { c.Redis.ReadTimeoutSeconds = 0 },
-			wantErr: "redis.read_timeout_seconds",
-		},
-		{
-			name:    "redis write timeout",
-			mutate:  func(c *Config) { c.Redis.WriteTimeoutSeconds = 0 },
-			wantErr: "redis.write_timeout_seconds",
-		},
-		{
-			name:    "redis pool size",
-			mutate:  func(c *Config) { c.Redis.PoolSize = 0 },
-			wantErr: "redis.pool_size",
-		},
-		{
-			name:    "redis idle exceeds pool",
-			mutate:  func(c *Config) { c.Redis.MinIdleConns = c.Redis.PoolSize + 1 },
-			wantErr: "redis.min_idle_conns cannot exceed",
+			name:    "database path empty",
+			mutate:  func(c *Config) { c.Database.Path = "" },
+			wantErr: "database.path",
 		},
 		{
 			name:    "dashboard cache disabled negative",
