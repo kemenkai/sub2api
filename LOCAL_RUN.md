@@ -21,6 +21,10 @@ make build          # 构建前端并嵌入，产出单个二进制 backend/bin/
 - 安装向导：简化为 SQLite 路径 + 管理员账号
 - 已移除：Docker/compose/install.sh 部署路径不再维护（`deploy/` 目录为上游遗留，仅供参考）
 
+## 同步上游更新
+
+上游发布新版本后，按 [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) 执行合并（含 PG→SQLite 改写速查表与排错指引，可直接交给 AI 执行）。
+
 ## 常用命令
 
 ```bash
