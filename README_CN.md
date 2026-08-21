@@ -6,13 +6,18 @@
 
 [![Go](https://img.shields.io/badge/Go-1.26.5-00ADD8.svg)](https://golang.org/)
 [![Vue](https://img.shields.io/badge/Vue-3.4+-4FC08D.svg)](https://vuejs.org/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-336791.svg)](https://www.postgresql.org/)
-[![Redis](https://img.shields.io/badge/Redis-7+-DC382D.svg)](https://redis.io/)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://www.docker.com/)
+[![SQLite](https://img.shields.io/badge/SQLite-嵌入式-003B57.svg)](https://www.sqlite.org/)
+[![Zero Dependencies](https://img.shields.io/badge/外部依赖-零-success.svg)](LOCAL_RUN.md)
 
 <a href="https://trendshift.io/repositories/21823" target="_blank"><img src="https://trendshift.io/api/badge/repositories/21823" alt="Wei-Shaw%2Fsub2api | Trendshift" width="250" height="55"/></a>
 
 **AI API 网关平台 - 订阅配额分发管理**
+
+> 🚀 **本仓库是 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的 SQLite 本地版分支**：将 PostgreSQL 替换为嵌入式 SQLite、移除 Redis 依赖（全部改为进程内内存实现），**无需安装任何外部服务或 Docker，单二进制一条命令即可运行**，适合个人本地/轻量部署。详见 [LOCAL_RUN.md](LOCAL_RUN.md)。
+>
+> ```bash
+> make build && ./backend/bin/sub2api   # 构建并运行，打开 http://localhost:8080
+> ```
 
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
