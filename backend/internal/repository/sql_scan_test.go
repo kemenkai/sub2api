@@ -9,9 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseFlexibleSQLiteTime(t *testing.T) {
-	setGroupUsageRollupTestTimezone(t)
-
+func TestParseSQLiteTimeText(t *testing.T) {
 	cases := []struct {
 		name  string
 		input string
@@ -33,21 +31,31 @@ func TestParseFlexibleSQLiteTime(t *testing.T) {
 			want:  time.Date(2026, 8, 21, 6, 13, 45, 16538000, time.UTC),
 		},
 		{
-			name:  "plain local",
+			name:  "plain UTC",
 			input: "2026-08-21 14:13:45",
-			want:  time.Date(2026, 8, 21, 6, 13, 45, 0, time.UTC),
+			want:  time.Date(2026, 8, 21, 14, 13, 45, 0, time.UTC),
+		},
+		{
+			name:  "plain UTC with fraction",
+			input: "2026-08-21 14:13:45.016538",
+			want:  time.Date(2026, 8, 21, 14, 13, 45, 16538000, time.UTC),
+		},
+		{
+			name:  "date only",
+			input: "2026-08-21",
+			want:  time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseFlexibleSQLiteTime(tc.input)
+			got, err := parseSQLiteTimeText(tc.input)
 			require.NoError(t, err)
 			require.True(t, tc.want.Equal(got), "want %v, got %v", tc.want, got)
 		})
 	}
 
-	_, err := parseFlexibleSQLiteTime("")
+	_, err := parseSQLiteTimeText("")
 	require.Error(t, err)
-	_, err = parseFlexibleSQLiteTime("not-a-time")
+	_, err = parseSQLiteTimeText("not-a-time")
 	require.Error(t, err)
 }

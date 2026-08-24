@@ -436,14 +436,19 @@ func (r *opsRepository) GetLatestHourlyBucketStart(ctx context.Context) (time.Ti
 		return time.Time{}, false, fmt.Errorf("nil ops repository")
 	}
 
-	var value sql.NullTime
+	// SQLite 聚合表达式丢失列类型，驱动返回文本而非 time.Time，需手工解析。
+	var value sql.NullString
 	if err := r.db.QueryRowContext(ctx, `SELECT MAX(bucket_start) FROM ops_metrics_hourly`).Scan(&value); err != nil {
 		return time.Time{}, false, err
 	}
 	if !value.Valid {
 		return time.Time{}, false, nil
 	}
-	return value.Time.UTC(), true, nil
+	t, err := parseSQLiteTimeText(value.String)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("解析 ops_metrics_hourly.bucket_start %q: %w", value.String, err)
+	}
+	return t.UTC(), true, nil
 }
 
 func (r *opsRepository) GetLatestDailyBucketDate(ctx context.Context) (time.Time, bool, error) {
@@ -451,13 +456,17 @@ func (r *opsRepository) GetLatestDailyBucketDate(ctx context.Context) (time.Time
 		return time.Time{}, false, fmt.Errorf("nil ops repository")
 	}
 
-	var value sql.NullTime
+	var value sql.NullString
 	if err := r.db.QueryRowContext(ctx, `SELECT MAX(bucket_date) FROM ops_metrics_daily`).Scan(&value); err != nil {
 		return time.Time{}, false, err
 	}
 	if !value.Valid {
 		return time.Time{}, false, nil
 	}
-	t := value.Time.UTC()
+	parsed, err := parseSQLiteTimeText(value.String)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("解析 ops_metrics_daily.bucket_date %q: %w", value.String, err)
+	}
+	t := parsed.UTC()
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), true, nil
 }

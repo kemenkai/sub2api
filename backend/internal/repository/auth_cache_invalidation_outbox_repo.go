@@ -137,7 +137,7 @@ func (r *authCacheInvalidationOutboxRepository) RetryClaimed(ctx context.Context
 func (r *authCacheInvalidationOutboxRepository) Stats(ctx context.Context) (service.AuthCacheInvalidationOutboxStats, error) {
 	var (
 		stats     service.AuthCacheInvalidationOutboxStats
-		oldest    sql.NullTime
+		oldest    sql.NullString
 		lastError sql.NullString
 	)
 	err := r.db.QueryRowContext(ctx, `
@@ -153,7 +153,11 @@ func (r *authCacheInvalidationOutboxRepository) Stats(ctx context.Context) (serv
 		return stats, err
 	}
 	if oldest.Valid {
-		value := oldest.Time
+		// SQLite 聚合表达式丢失列类型，驱动返回文本而非 time.Time，需手工解析。
+		value, parseErr := parseSQLiteTimeText(oldest.String)
+		if parseErr != nil {
+			return stats, fmt.Errorf("解析最早创建时间 %q: %w", oldest.String, parseErr)
+		}
 		stats.OldestCreatedAt = &value
 	}
 	if lastError.Valid {

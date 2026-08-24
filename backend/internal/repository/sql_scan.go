@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,32 @@ const sqlDriverTimeLayout = "2006-01-02 15:04:05.999999999 -0700 MST"
 // 列类型信息、不再自动回扫 time.Time，需要在 Go 侧手工解析。
 func parseSQLDriverTime(raw string) (time.Time, error) {
 	return time.Parse(sqlDriverTimeLayout, strings.TrimSpace(raw))
+}
+
+// parseSQLiteTimeText 解析 SQLite 驱动原样返回的时间文本。MIN/MAX/datetime() 等
+// 表达式会丢失列类型信息，驱动不再自动回扫 time.Time，需要在 Go 侧手工解析。
+// 兼容格式：t.String()（可带 " m=±" 单调时钟后缀）、RFC3339、
+// UTC 的 'YYYY-MM-DD HH:MM:SS[.ffffff]'（CURRENT_TIMESTAMP / datetime() 输出）与 'YYYY-MM-DD'。
+func parseSQLiteTimeText(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, fmt.Errorf("空时间字符串")
+	}
+	// time.Parse 无法处理 Go 单调时钟后缀（" m=±..."），先剥离。
+	if idx := strings.Index(raw, " m="); idx >= 0 {
+		raw = raw[:idx]
+	}
+	for _, layout := range []string{
+		sqlDriverTimeLayout,
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("无法解析时间 %q", raw)
 }
 
 // inClause 返回从 start 开始的 count 个 $n 占位符（"$1,$2,$3"），

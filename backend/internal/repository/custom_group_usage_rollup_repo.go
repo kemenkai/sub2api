@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -46,7 +45,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 			nil, &retainedFromStr); err != nil {
 			return nil, err
 		}
-		retainedFrom, parseErr := parseFlexibleSQLiteTime(retainedFromStr)
+		retainedFrom, parseErr := parseSQLiteTimeText(retainedFromStr)
 		if parseErr != nil {
 			return nil, fmt.Errorf("解析 retained_from %q: %w", retainedFromStr, parseErr)
 		}
@@ -158,30 +157,6 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 	return results, nil
 }
 
-// parseFlexibleSQLiteTime 兼容解析驱动写入的时间文本：
-// t.String() 格式（如 "2026-08-21 14:13:45.016538 +0800 CST"，本地 time.Now() 写入时
-// 还会带 " m=+..." 单调时钟后缀）、RFC3339 与 'YYYY-MM-DD HH:MM:SS'（SQLite DEFAULT CURRENT_TIMESTAMP）。
-func parseFlexibleSQLiteTime(value string) (time.Time, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return time.Time{}, fmt.Errorf("空时间字符串")
-	}
-	// time.Parse 无法处理 Go 单调时钟后缀（" m=±..."），先剥离。
-	if idx := strings.Index(value, " m="); idx >= 0 {
-		value = value[:idx]
-	}
-	if t, err := time.Parse(sqlDriverTimeLayout, value); err == nil {
-		return t, nil
-	}
-	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t, nil
-	}
-	if t, err := time.ParseInLocation("2006-01-02 15:04:05", value, timezone.Location()); err == nil {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("无法解析时间 %q", value)
-}
-
 // SyncGroupUsageRollups 将服务端配置时区今日以前的用量发布为分组日桶。
 func (r *dashboardAggregationRepository) SyncGroupUsageRollups(ctx context.Context, todayStart time.Time) error {
 	if r == nil || r.sql == nil {
@@ -244,7 +219,7 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 	}
 	retainedFrom := todayStart
 	if earliest.Valid {
-		parsed, err := parseFlexibleSQLiteTime(earliest.String)
+		parsed, err := parseSQLiteTimeText(earliest.String)
 		if err != nil {
 			return fmt.Errorf("解析最早用量记录时间 %q: %w", earliest.String, err)
 		}

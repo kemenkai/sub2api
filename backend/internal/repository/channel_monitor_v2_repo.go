@@ -1044,9 +1044,15 @@ func (r *channelMonitorV2Repository) loadFacts(ctx context.Context, filter servi
 	defer func() { _ = rows.Close() }()
 	facts := []channelMonitorV2Fact{}
 	for rows.Next() {
-		var bucket time.Time
+		// 聚合/表达式形式的 bucketExpr（MIN()、datetime()）丢失列类型，
+		// 驱动返回文本；直接列扫描也可能返回 time.Time。统一按文本扫描后解析。
+		var bucketText string
 		var f channelMonitorV2Fact
-		if err := rows.Scan(&bucket, &f.Platform, &f.GroupID, &f.GroupName, &f.Model, &f.Success, &f.Errors, &f.UpstreamAffected, &f.UpstreamAttempts, &f.Input, &f.Output, &f.CacheCreation, &f.CacheRead, &f.TTFTSum, &f.TTFTCount, &f.DurationSum, &f.DurationCount); err != nil {
+		if err := rows.Scan(&bucketText, &f.Platform, &f.GroupID, &f.GroupName, &f.Model, &f.Success, &f.Errors, &f.UpstreamAffected, &f.UpstreamAttempts, &f.Input, &f.Output, &f.CacheCreation, &f.CacheRead, &f.TTFTSum, &f.TTFTCount, &f.DurationSum, &f.DurationCount); err != nil {
+			return nil, err
+		}
+		bucket, err := parseSQLiteTimeText(bucketText)
+		if err != nil {
 			return nil, err
 		}
 		f.BucketStart = bucket.UTC().Format(time.RFC3339Nano)
@@ -1085,9 +1091,14 @@ func (r *channelMonitorV2Repository) loadHistograms(ctx context.Context, filter 
 	defer func() { _ = rows.Close() }()
 	out := []channelMonitorV2Histogram{}
 	for rows.Next() {
-		var bucket time.Time
+		// 同 loadFacts：聚合/表达式形式的 bucketExpr 以文本返回，统一解析。
+		var bucketText string
 		var h channelMonitorV2Histogram
-		if err := rows.Scan(&bucket, &h.Platform, &h.GroupID, &h.Model, &h.UserID, &h.Metric, &h.UpperBound, &h.Count); err != nil {
+		if err := rows.Scan(&bucketText, &h.Platform, &h.GroupID, &h.Model, &h.UserID, &h.Metric, &h.UpperBound, &h.Count); err != nil {
+			return nil, err
+		}
+		bucket, err := parseSQLiteTimeText(bucketText)
+		if err != nil {
 			return nil, err
 		}
 		h.BucketStart = bucket.UTC().Format(time.RFC3339Nano)
