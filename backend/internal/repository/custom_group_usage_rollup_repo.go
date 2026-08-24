@@ -158,12 +158,20 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 	return results, nil
 }
 
-// parseFlexibleSQLiteTime 兼容解析两种存储格式的时间文本：
-// RFC3339（Go time.Time 绑定写入）与 'YYYY-MM-DD HH:MM:SS'（SQLite DEFAULT CURRENT_TIMESTAMP）。
+// parseFlexibleSQLiteTime 兼容解析驱动写入的时间文本：
+// t.String() 格式（如 "2026-08-21 14:13:45.016538 +0800 CST"，本地 time.Now() 写入时
+// 还会带 " m=+..." 单调时钟后缀）、RFC3339 与 'YYYY-MM-DD HH:MM:SS'（SQLite DEFAULT CURRENT_TIMESTAMP）。
 func parseFlexibleSQLiteTime(value string) (time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return time.Time{}, fmt.Errorf("空时间字符串")
+	}
+	// time.Parse 无法处理 Go 单调时钟后缀（" m=±..."），先剥离。
+	if idx := strings.Index(value, " m="); idx >= 0 {
+		value = value[:idx]
+	}
+	if t, err := time.Parse(sqlDriverTimeLayout, value); err == nil {
+		return t, nil
 	}
 	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
 		return t, nil
@@ -229,13 +237,18 @@ func (r *dashboardAggregationRepository) syncGroupUsageRollupsInTx(ctx context.C
 		}
 	}
 
-	var earliest sql.NullTime
+	// SQLite 聚合表达式丢失列类型信息，驱动返回文本而非 time.Time，需手工解析。
+	var earliest sql.NullString
 	if err := scanSingleRow(ctx, r.sql, "SELECT MIN(created_at) FROM usage_logs", nil, &earliest); err != nil {
 		return fmt.Errorf("读取最早用量记录: %w", err)
 	}
 	retainedFrom := todayStart
 	if earliest.Valid {
-		retainedFrom = earliest.Time.UTC()
+		parsed, err := parseFlexibleSQLiteTime(earliest.String)
+		if err != nil {
+			return fmt.Errorf("解析最早用量记录时间 %q: %w", earliest.String, err)
+		}
+		retainedFrom = parsed.UTC()
 	}
 	retainedDate := service.GroupUsageDate(retainedFrom)
 	retainedDateTime, err := service.ParseGroupUsageDate(retainedDate)
