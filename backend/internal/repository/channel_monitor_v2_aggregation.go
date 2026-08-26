@@ -306,6 +306,9 @@ ELSE 2147483647 END`
 // 原 PG 实现是一条含数据修改 CTE 的复合语句（metric_rows/user_rows AS (INSERT ...)），
 // SQLite 不支持 CTE 内的 DML，拆成三条 INSERT，共享同一段 classified CTE 文本。
 // DISTINCT ON 改写为 ROW_NUMBER() 窗口取 rn=1。
+// 上游逻辑（0.1.183）：composite 分组只是路由层，平台字段解析到具体账号平台
+// （与 usage 侧 usageLogEffectivePlatformExpr 对齐），因此 candidates 需要
+// LEFT JOIN groups/accounts，列名全部以 current_error. 限定避免歧义。
 const channelMonitorV2ErrorClassifiedCTE = `
 WITH candidate_ids AS (
   SELECT DISTINCT request_id
@@ -314,21 +317,26 @@ WITH candidate_ids AS (
 ),
 candidates AS (
   SELECT
-    strftime('%Y-%m-%d %H:%M:00', substr(created_at, 1, 19)) AS bucket_start,
-    lower(COALESCE(NULLIF(TRIM(platform), ''), 'unknown')) AS platform,
-    COALESCE(group_id, 0) AS group_id,
-    COALESCE(NULLIF(TRIM(requested_model), ''), NULLIF(TRIM(model), ''), 'unknown') AS model,
-    user_id, error_type, error_owner, COALESCE(status_code, 0) AS status_code,
-    COALESCE(upstream_status_code, 0) AS upstream_status_code,
-    lower(trim(COALESCE(error_type, '') || ' ' || COALESCE(error_source, '') || ' ' ||
-      COALESCE(error_message, '') || ' ' || COALESCE(upstream_error_message, '') || ' ' ||
-      COALESCE(upstream_error_detail, '') || ' ' || COALESCE(error_body, ''))) AS text,
-    (CASE WHEN json_type(upstream_errors) = 'array' THEN json_array_length(upstream_errors) > 0 ELSE FALSE END
-      OR error_owner = 'provider' OR upstream_status_code IS NOT NULL) AS upstream_affected,
-    CASE WHEN json_type(upstream_errors) = 'array' THEN json_array_length(upstream_errors) ELSE 0 END AS upstream_attempts,
-    created_at, id,
-    COALESCE(NULLIF(request_id, ''), 'error:' || id) AS dedup_key
+    strftime('%Y-%m-%d %H:%M:00', substr(current_error.created_at, 1, 19)) AS bucket_start,
+    lower(CASE
+      WHEN g.platform = 'composite' THEN COALESCE(NULLIF(TRIM(a.platform), ''), NULLIF(NULLIF(lower(TRIM(current_error.platform)), ''), 'composite'), 'unknown')
+      ELSE COALESCE(NULLIF(TRIM(current_error.platform), ''), 'unknown')
+    END) AS platform,
+    COALESCE(current_error.group_id, 0) AS group_id,
+    COALESCE(NULLIF(TRIM(current_error.requested_model), ''), NULLIF(TRIM(current_error.model), ''), 'unknown') AS model,
+    current_error.user_id, current_error.error_type, current_error.error_owner, COALESCE(current_error.status_code, 0) AS status_code,
+    COALESCE(current_error.upstream_status_code, 0) AS upstream_status_code,
+    lower(trim(COALESCE(current_error.error_type, '') || ' ' || COALESCE(current_error.error_source, '') || ' ' ||
+      COALESCE(current_error.error_message, '') || ' ' || COALESCE(current_error.upstream_error_message, '') || ' ' ||
+      COALESCE(current_error.upstream_error_detail, '') || ' ' || COALESCE(current_error.error_body, ''))) AS text,
+    (CASE WHEN json_type(current_error.upstream_errors) = 'array' THEN json_array_length(current_error.upstream_errors) > 0 ELSE FALSE END
+      OR current_error.error_owner = 'provider' OR current_error.upstream_status_code IS NOT NULL) AS upstream_affected,
+    CASE WHEN json_type(current_error.upstream_errors) = 'array' THEN json_array_length(current_error.upstream_errors) ELSE 0 END AS upstream_attempts,
+    current_error.created_at, current_error.id,
+    COALESCE(NULLIF(current_error.request_id, ''), 'error:' || current_error.id) AS dedup_key
   FROM ops_error_logs current_error
+  LEFT JOIN groups g ON g.id = current_error.group_id
+  LEFT JOIN accounts a ON a.id = current_error.account_id
   WHERE (
       (NULLIF(current_error.request_id, '') IS NULL AND current_error.created_at >= $1 AND current_error.created_at < $2)
       OR (

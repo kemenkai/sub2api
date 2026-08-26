@@ -1088,6 +1088,58 @@ CREATE TABLE IF NOT EXISTS ops_ingress_reject_aggregates (
 CREATE INDEX IF NOT EXISTS idx_ops_ingress_reject_aggregates_bucket ON ops_ingress_reject_aggregates (bucket_start DESC);
 CREATE INDEX IF NOT EXISTS idx_ops_ingress_reject_aggregates_reason_bucket ON ops_ingress_reject_aggregates (reject_reason, bucket_start DESC);
 CREATE INDEX IF NOT EXISTS idx_ops_ingress_reject_aggregates_ip_bucket ON ops_ingress_reject_aggregates (client_ip, bucket_start DESC);
+
+-- ========== 插件系统（原迁移 229 / 230，原生 SQL 管理，非 ent） ==========
+-- 最终形态已含 230 的 artifact_data 列（BLOB 对应 BYTEA）。
+
+CREATE TABLE IF NOT EXISTS sub2api_plugin_installations (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin_key       TEXT NOT NULL UNIQUE,
+    name             TEXT NOT NULL,
+    version          TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    author           TEXT NOT NULL DEFAULT '',
+    manifest         TEXT NOT NULL DEFAULT '{}',
+    artifact_data    BLOB,
+    artifact_path    TEXT NOT NULL,
+    install_path     TEXT NOT NULL,
+    binary_path      TEXT NOT NULL,
+    binary_sha256    TEXT NOT NULL,
+    signature_status TEXT NOT NULL DEFAULT 'unsigned',
+    state            TEXT NOT NULL DEFAULT 'disabled',
+    config_encrypted TEXT NOT NULL DEFAULT '',
+    last_error       TEXT NOT NULL DEFAULT '',
+    installed_by     INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    installed_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    enabled_at       DATETIME,
+    updated_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT sub2api_plugin_installations_state_check
+        CHECK (state IN ('disabled', 'starting', 'enabled', 'error', 'incompatible')),
+    CONSTRAINT sub2api_plugin_installations_signature_status_check
+        CHECK (signature_status IN ('trusted', 'unsigned'))
+);
+
+CREATE TABLE IF NOT EXISTS sub2api_plugin_bindings (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin_id       INTEGER NOT NULL REFERENCES sub2api_plugin_installations(id) ON DELETE CASCADE,
+    capability      TEXT NOT NULL,
+    platform        TEXT NOT NULL,
+    account_type    TEXT NOT NULL,
+    enabled         BOOLEAN NOT NULL DEFAULT 0,
+    rollout_percent INTEGER NOT NULL DEFAULT 100,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT sub2api_plugin_bindings_rollout_check CHECK (rollout_percent BETWEEN 0 AND 100),
+    CONSTRAINT sub2api_plugin_bindings_scope_unique UNIQUE (plugin_id, capability, platform, account_type)
+);
+CREATE INDEX IF NOT EXISTS idx_sub2api_plugin_bindings_plugin_id
+    ON sub2api_plugin_bindings(plugin_id);
+CREATE INDEX IF NOT EXISTS idx_sub2api_plugin_bindings_enabled_scope
+    ON sub2api_plugin_bindings(platform, account_type, capability)
+    WHERE enabled = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sub2api_plugin_bindings_one_enabled_scope
+    ON sub2api_plugin_bindings(capability, platform, account_type)
+    WHERE enabled = 1;
 `
 
 // sqliteSeedSQL 为单行水位/配置表写入初始行（幂等）。

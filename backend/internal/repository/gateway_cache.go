@@ -8,18 +8,22 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 const stickySessionPrefix = "sticky_session:"
+const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
 
 type gatewayCache struct {
 	store *memoryStore
 	// live-call 记录的 HASH 数据（进程内，替代原 Redis HASH）
 	hashes *ttlHashStore
+	// mu 串行化 session-window 的 CAS 复合操作（替代原 Lua 脚本原子性）
+	mu sync.Mutex
 }
 
 func NewGatewayCache(store *memoryStore) service.GatewayCache {
@@ -30,6 +34,10 @@ func NewGatewayCache(store *memoryStore) service.GatewayCache {
 // 格式: sticky_session:{groupID}:{sessionHash}
 func buildSessionKey(groupID int64, sessionHash string) string {
 	return fmt.Sprintf("%s%d:%s", stickySessionPrefix, groupID, sessionHash)
+}
+
+func buildOpenAIResponsesSessionWindowKey(groupID int64, sessionHash string) string {
+	return fmt.Sprintf("%s%d:%s", openAIResponsesSessionWindowPrefix, groupID, sessionHash)
 }
 
 func (c *gatewayCache) GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error) {
@@ -71,6 +79,69 @@ func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64
 	c.store.Delete(key)
 	return nil
 }
+
+// ClaimOpenAIResponsesSessionWindow 对应原 claimOpenAIResponsesSessionWindowScript：
+// 原子地读取旧值并写入新 owner（GET + SET PX），返回旧 owner（无旧值时 nil）。
+// 单进程下用实例互斥锁保证与 Lua 脚本等价的原子性。
+func (c *gatewayCache) ClaimOpenAIResponsesSessionWindow(ctx context.Context, groupID int64, sessionHash string, owner []byte, ttl time.Duration) ([]byte, error) {
+	if c == nil || c.store == nil {
+		return nil, errors.New("gateway cache unavailable")
+	}
+	if len(owner) == 0 || strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return nil, errors.New("invalid OpenAI Responses session-window claim")
+	}
+	key := buildOpenAIResponsesSessionWindowKey(groupID, sessionHash)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	previous, found := c.store.Get(key)
+	c.store.Set(key, string(owner), ttl)
+	if !found {
+		return nil, nil
+	}
+	return []byte(previous), nil
+}
+
+// CompareAndRefreshOpenAIResponsesSessionWindow 对应原 compareAndRefresh 脚本：
+// 仅当当前值与 expected 相等时刷新 TTL（PEXPIRE），返回是否成功。
+func (c *gatewayCache) CompareAndRefreshOpenAIResponsesSessionWindow(ctx context.Context, groupID int64, sessionHash string, expected []byte, ttl time.Duration) (bool, error) {
+	if c == nil || c.store == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	if len(expected) == 0 || strings.TrimSpace(sessionHash) == "" || ttl <= 0 {
+		return false, errors.New("invalid OpenAI Responses session-window refresh")
+	}
+	key := buildOpenAIResponsesSessionWindowKey(groupID, sessionHash)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, found := c.store.Get(key)
+	if !found || current != string(expected) {
+		return false, nil
+	}
+	c.store.Set(key, current, ttl)
+	return true, nil
+}
+
+// CompareAndDeleteOpenAIResponsesSessionWindow 对应原 compareAndDelete 脚本：
+// 仅当当前值与 expected 相等时删除，返回是否成功。
+func (c *gatewayCache) CompareAndDeleteOpenAIResponsesSessionWindow(ctx context.Context, groupID int64, sessionHash string, expected []byte) (bool, error) {
+	if c == nil || c.store == nil {
+		return false, errors.New("gateway cache unavailable")
+	}
+	if len(expected) == 0 || strings.TrimSpace(sessionHash) == "" {
+		return false, errors.New("invalid OpenAI Responses session-window delete")
+	}
+	key := buildOpenAIResponsesSessionWindowKey(groupID, sessionHash)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current, found := c.store.Get(key)
+	if !found || current != string(expected) {
+		return false, nil
+	}
+	c.store.Delete(key)
+	return true, nil
+}
+
+var _ service.OpenAIWSSessionPreemptionCache = (*gatewayCache)(nil)
 
 const (
 	grokVideoPendingBillingPrefix = "grok_video_pending:"
@@ -178,19 +249,43 @@ func (c *gatewayCache) GetReasoningContent(ctx context.Context, itemID string) (
 	return val, nil
 }
 
-const cyberSessionBlockPrefix = "cyber_session_block:"
+const (
+	cyberSessionBlockPrefix = "cyber_session_block:"
+	cyberSessionScopePrefix = "cyber_session_scope:"
+)
 
-// SetCyberSessionBlocked 把被 cyber_policy 命中的会话写入屏蔽表（TTL 自动过期）。
-// 存储值 "1" 作为存在标记（IsCyberSessionBlocked 只检查 key 是否存在，不读值）。
-func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, key string, ttl time.Duration) error {
-	c.store.Set(cyberSessionBlockPrefix+key, "1", ttl)
+// SetCyberSessionBlocked 写入精确屏蔽键（值为存在标记 "1"，TTL 自动过期），
+// 全部写完后才激活粗粒度 scope 标记。进程内实现无需上游的分批 pipeline。
+func (c *gatewayCache) SetCyberSessionBlocked(ctx context.Context, scopeKey string, keys []string, ttl time.Duration) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		if key != "" {
+			c.store.Set(cyberSessionBlockPrefix+key, "1", ttl)
+		}
+	}
+	if scopeKey != "" {
+		c.store.Set(cyberSessionScopePrefix+scopeKey, "1", ttl)
+	}
 	return nil
 }
 
-// IsCyberSessionBlocked 查询会话是否在屏蔽表中。
-func (c *gatewayCache) IsCyberSessionBlocked(ctx context.Context, key string) (bool, error) {
-	_, found := c.store.Get(cyberSessionBlockPrefix + key)
+// IsCyberSessionScopeActive 查询粗粒度 scope 标记是否处于激活状态。
+func (c *gatewayCache) IsCyberSessionScopeActive(ctx context.Context, scopeKey string) (bool, error) {
+	_, found := c.store.Get(cyberSessionScopePrefix + scopeKey)
 	return found, nil
+}
+
+// FindCyberSessionBlocked 按调用方顺序逐键检查，返回第一个被屏蔽的 key
+// （保持上游 MGET 批次的最早匹配语义）。
+func (c *gatewayCache) FindCyberSessionBlocked(ctx context.Context, keys []string) (string, error) {
+	for _, key := range keys {
+		if _, found := c.store.Get(cyberSessionBlockPrefix + key); found {
+			return key, nil
+		}
+	}
+	return "", nil
 }
 
 // ============================================

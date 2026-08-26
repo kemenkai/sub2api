@@ -133,12 +133,12 @@ func TestGatewayCacheCyberSessionBlock(t *testing.T) {
 	require.True(t, ok)
 	ctx := context.Background()
 
-	blocked, err := cache.IsCyberSessionBlocked(ctx, "sess-1")
+	matched, err := cache.FindCyberSessionBlocked(ctx, []string{"sess-1"})
 	require.NoError(t, err)
-	require.False(t, blocked)
+	require.Equal(t, "", matched)
 
-	require.NoError(t, cache.SetCyberSessionBlocked(ctx, "sess-1", time.Minute))
-	blocked, err = cache.IsCyberSessionBlocked(ctx, "sess-1")
+	require.NoError(t, cache.SetCyberSessionBlocked(ctx, "", []string{"sess-1"}, time.Minute))
+	matched, err = cache.FindCyberSessionBlocked(ctx, []string{"sess-1"})
 	require.NoError(t, err)
-	require.True(t, blocked)
+	require.Equal(t, "sess-1", matched)
 }
