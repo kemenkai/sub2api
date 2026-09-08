@@ -869,6 +869,60 @@ func (_u *UsageLogUpdate) ClearReasoningEffort() *UsageLogUpdate {
 	return _u
 }
 
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (_u *UsageLogUpdate) SetRequestedReasoningEffort(v string) *UsageLogUpdate {
+	_u.mutation.SetRequestedReasoningEffort(v)
+	return _u
+}
+
+// SetNillableRequestedReasoningEffort sets the "requested_reasoning_effort" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableRequestedReasoningEffort(v *string) *UsageLogUpdate {
+	if v != nil {
+		_u.SetRequestedReasoningEffort(*v)
+	}
+	return _u
+}
+
+// ClearRequestedReasoningEffort clears the value of the "requested_reasoning_effort" field.
+func (_u *UsageLogUpdate) ClearRequestedReasoningEffort() *UsageLogUpdate {
+	_u.mutation.ClearRequestedReasoningEffort()
+	return _u
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (_u *UsageLogUpdate) SetUpstreamRequestID(v string) *UsageLogUpdate {
+	_u.mutation.SetUpstreamRequestID(v)
+	return _u
+}
+
+// SetNillableUpstreamRequestID sets the "upstream_request_id" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableUpstreamRequestID(v *string) *UsageLogUpdate {
+	if v != nil {
+		_u.SetUpstreamRequestID(*v)
+	}
+	return _u
+}
+
+// ClearUpstreamRequestID clears the value of the "upstream_request_id" field.
+func (_u *UsageLogUpdate) ClearUpstreamRequestID() *UsageLogUpdate {
+	_u.mutation.ClearUpstreamRequestID()
+	return _u
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (_u *UsageLogUpdate) SetNativeCompactionV2(v bool) *UsageLogUpdate {
+	_u.mutation.SetNativeCompactionV2(v)
+	return _u
+}
+
+// SetNillableNativeCompactionV2 sets the "native_compaction_v2" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableNativeCompactionV2(v *bool) *UsageLogUpdate {
+	if v != nil {
+		_u.SetNativeCompactionV2(*v)
+	}
+	return _u
+}
+
 // SetBillingType sets the "billing_type" field.
 func (_u *UsageLogUpdate) SetBillingType(v int8) *UsageLogUpdate {
 	_u.mutation.ResetBillingType()
@@ -1347,6 +1401,16 @@ func (_u *UsageLogUpdate) check() error {
 			return &ValidationError{Name: "reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.reasoning_effort": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.RequestedReasoningEffort(); ok {
+		if err := usagelog.RequestedReasoningEffortValidator(v); err != nil {
+			return &ValidationError{Name: "requested_reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.requested_reasoning_effort": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UpstreamRequestID(); ok {
+		if err := usagelog.UpstreamRequestIDValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_request_id", err: fmt.Errorf(`ent: validator failed for field "UsageLog.upstream_request_id": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.UserAgent(); ok {
 		if err := usagelog.UserAgentValidator(v); err != nil {
 			return &ValidationError{Name: "user_agent", err: fmt.Errorf(`ent: validator failed for field "UsageLog.user_agent": %w`, err)}
@@ -1624,6 +1688,21 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.ReasoningEffortCleared() {
 		_spec.ClearField(usagelog.FieldReasoningEffort, field.TypeString)
+	}
+	if value, ok := _u.mutation.RequestedReasoningEffort(); ok {
+		_spec.SetField(usagelog.FieldRequestedReasoningEffort, field.TypeString, value)
+	}
+	if _u.mutation.RequestedReasoningEffortCleared() {
+		_spec.ClearField(usagelog.FieldRequestedReasoningEffort, field.TypeString)
+	}
+	if value, ok := _u.mutation.UpstreamRequestID(); ok {
+		_spec.SetField(usagelog.FieldUpstreamRequestID, field.TypeString, value)
+	}
+	if _u.mutation.UpstreamRequestIDCleared() {
+		_spec.ClearField(usagelog.FieldUpstreamRequestID, field.TypeString)
+	}
+	if value, ok := _u.mutation.NativeCompactionV2(); ok {
+		_spec.SetField(usagelog.FieldNativeCompactionV2, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.BillingType(); ok {
 		_spec.SetField(usagelog.FieldBillingType, field.TypeInt8, value)
@@ -2726,6 +2805,60 @@ func (_u *UsageLogUpdateOne) ClearReasoningEffort() *UsageLogUpdateOne {
 	return _u
 }
 
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (_u *UsageLogUpdateOne) SetRequestedReasoningEffort(v string) *UsageLogUpdateOne {
+	_u.mutation.SetRequestedReasoningEffort(v)
+	return _u
+}
+
+// SetNillableRequestedReasoningEffort sets the "requested_reasoning_effort" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableRequestedReasoningEffort(v *string) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetRequestedReasoningEffort(*v)
+	}
+	return _u
+}
+
+// ClearRequestedReasoningEffort clears the value of the "requested_reasoning_effort" field.
+func (_u *UsageLogUpdateOne) ClearRequestedReasoningEffort() *UsageLogUpdateOne {
+	_u.mutation.ClearRequestedReasoningEffort()
+	return _u
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (_u *UsageLogUpdateOne) SetUpstreamRequestID(v string) *UsageLogUpdateOne {
+	_u.mutation.SetUpstreamRequestID(v)
+	return _u
+}
+
+// SetNillableUpstreamRequestID sets the "upstream_request_id" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableUpstreamRequestID(v *string) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetUpstreamRequestID(*v)
+	}
+	return _u
+}
+
+// ClearUpstreamRequestID clears the value of the "upstream_request_id" field.
+func (_u *UsageLogUpdateOne) ClearUpstreamRequestID() *UsageLogUpdateOne {
+	_u.mutation.ClearUpstreamRequestID()
+	return _u
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (_u *UsageLogUpdateOne) SetNativeCompactionV2(v bool) *UsageLogUpdateOne {
+	_u.mutation.SetNativeCompactionV2(v)
+	return _u
+}
+
+// SetNillableNativeCompactionV2 sets the "native_compaction_v2" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableNativeCompactionV2(v *bool) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetNativeCompactionV2(*v)
+	}
+	return _u
+}
+
 // SetBillingType sets the "billing_type" field.
 func (_u *UsageLogUpdateOne) SetBillingType(v int8) *UsageLogUpdateOne {
 	_u.mutation.ResetBillingType()
@@ -3217,6 +3350,16 @@ func (_u *UsageLogUpdateOne) check() error {
 			return &ValidationError{Name: "reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.reasoning_effort": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.RequestedReasoningEffort(); ok {
+		if err := usagelog.RequestedReasoningEffortValidator(v); err != nil {
+			return &ValidationError{Name: "requested_reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.requested_reasoning_effort": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.UpstreamRequestID(); ok {
+		if err := usagelog.UpstreamRequestIDValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_request_id", err: fmt.Errorf(`ent: validator failed for field "UsageLog.upstream_request_id": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.UserAgent(); ok {
 		if err := usagelog.UserAgentValidator(v); err != nil {
 			return &ValidationError{Name: "user_agent", err: fmt.Errorf(`ent: validator failed for field "UsageLog.user_agent": %w`, err)}
@@ -3511,6 +3654,21 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if _u.mutation.ReasoningEffortCleared() {
 		_spec.ClearField(usagelog.FieldReasoningEffort, field.TypeString)
+	}
+	if value, ok := _u.mutation.RequestedReasoningEffort(); ok {
+		_spec.SetField(usagelog.FieldRequestedReasoningEffort, field.TypeString, value)
+	}
+	if _u.mutation.RequestedReasoningEffortCleared() {
+		_spec.ClearField(usagelog.FieldRequestedReasoningEffort, field.TypeString)
+	}
+	if value, ok := _u.mutation.UpstreamRequestID(); ok {
+		_spec.SetField(usagelog.FieldUpstreamRequestID, field.TypeString, value)
+	}
+	if _u.mutation.UpstreamRequestIDCleared() {
+		_spec.ClearField(usagelog.FieldUpstreamRequestID, field.TypeString)
+	}
+	if value, ok := _u.mutation.NativeCompactionV2(); ok {
+		_spec.SetField(usagelog.FieldNativeCompactionV2, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.BillingType(); ok {
 		_spec.SetField(usagelog.FieldBillingType, field.TypeInt8, value)

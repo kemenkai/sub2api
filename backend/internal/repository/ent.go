@@ -64,6 +64,10 @@ func MigrateSQLite(ctx context.Context, db *sql.DB) error {
 }
 
 func migrateSQLite(ctx context.Context, client *ent.Client, db *sql.DB) error {
+	// 列重命名必须先于 ent auto-migrate：ent 只会新增新列，并在整表重建时丢弃它不认识的旧列。
+	if err := migrateSQLiteGroupModelAllowlist(ctx, db); err != nil {
+		return fmt.Errorf("sqlite group model_allowlist migration: %w", err)
+	}
 	if err := client.Schema.Create(ctx); err != nil {
 		return fmt.Errorf("ent schema migrate: %w", err)
 	}
@@ -79,8 +83,21 @@ func migrateSQLite(ctx context.Context, client *ent.Client, db *sql.DB) error {
 	return ensureDefaultGroup(ctx, client)
 }
 
-// repairSQLiteData 执行幂等的存量数据修复（每次启动安全重放）。
+// repairSQLiteData 执行幂等的存量数据修复与迁移补列（每次启动安全重放）。
 func repairSQLiteData(ctx context.Context, db *sql.DB) error {
+	// 上游迁移 232/234：渠道定价表新增 1h 缓存写入价与 max 推理强度倍率列。
+	// 基线 DDL 的 CREATE TABLE IF NOT EXISTS 不会给存量表补列，这里按 PRAGMA 判断后补 ALTER。
+	for _, spec := range []sqliteColumnSpec{
+		{table: "channel_model_pricing", column: "cache_write_1h_price", ddl: "NUMERIC"},
+		{table: "channel_model_pricing", column: "max_reasoning_effort_multiplier", ddl: "NUMERIC"},
+		{table: "channel_pricing_intervals", column: "cache_write_1h_price", ddl: "NUMERIC"},
+		{table: "channel_account_stats_model_pricing", column: "cache_write_1h_price", ddl: "NUMERIC"},
+		{table: "channel_account_stats_pricing_intervals", column: "cache_write_1h_price", ddl: "NUMERIC"},
+	} {
+		if err := ensureSQLiteColumn(ctx, db, spec); err != nil {
+			return err
+		}
+	}
 	// 修复早期 SQLite 版探针快照写入的双重嵌套：
 	// extra.upstream_billing_probe 曾被误写为 {"upstream_billing_probe": {...}}，
 	// 这里把内层快照提升回正确层级。
@@ -91,6 +108,91 @@ func repairSQLiteData(ctx context.Context, db *sql.DB) error {
 		WHERE json_type(extra, '$.upstream_billing_probe.upstream_billing_probe') IS NOT NULL
 	`)
 	return err
+}
+
+// sqliteColumnSpec 描述一个需要在存量表上幂等补齐的列。
+type sqliteColumnSpec struct {
+	table  string
+	column string
+	ddl    string
+}
+
+// sqliteTableColumns 读取表的列名集合；表不存在时返回空集合。
+// 注意：SQLite 单连接池下必须先把 PRAGMA 游标读完并关闭，再执行后续语句，否则自锁。
+func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) (map[string]struct{}, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	columns := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			cid          int
+			name         string
+			columnType   string
+			notNull      int
+			defaultValue sql.NullString
+			primaryKey   int
+		)
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return nil, err
+		}
+		columns[name] = struct{}{}
+	}
+	return columns, rows.Err()
+}
+
+// ensureSQLiteColumn 在表存在且缺少该列时执行 ALTER TABLE ADD COLUMN（幂等）。
+func ensureSQLiteColumn(ctx context.Context, db *sql.DB, spec sqliteColumnSpec) error {
+	columns, err := sqliteTableColumns(ctx, db, spec.table)
+	if err != nil {
+		return err
+	}
+	if len(columns) == 0 {
+		// 表尚不存在：由基线 DDL 的 CREATE TABLE 负责，最终形态已含该列。
+		return nil
+	}
+	if _, ok := columns[spec.column]; ok {
+		return nil
+	}
+	_, err = db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", spec.table, spec.column, spec.ddl))
+	if err != nil {
+		return fmt.Errorf("add column %s.%s: %w", spec.table, spec.column, err)
+	}
+	return nil
+}
+
+// migrateSQLiteGroupModelAllowlist 是上游 PG 迁移 235/236 的 SQLite 移植：
+// groups.models_list_config 更名为 model_allowlist（两者 JSON 形态一致，数据原样保留）。
+// 必须在 ent auto-migrate 之前执行：ent 只会按 schema 新增 model_allowlist 列，
+// 并在整表重建时丢弃它不认识的旧列，事后再回填就来不及了。幂等，可重复执行：
+//  1. 只有旧列            -> RENAME COLUMN（SQLite ≥ 3.25 支持）；
+//  2. 两列并存            -> 新列仍为空时用旧列回填，旧列保留不动；
+//  3. 只有新列 / 两列都无 -> 交给 ent 按默认值补建，无事可做。
+func migrateSQLiteGroupModelAllowlist(ctx context.Context, db *sql.DB) error {
+	columns, err := sqliteTableColumns(ctx, db, "groups")
+	if err != nil {
+		return err
+	}
+	_, hasOld := columns["models_list_config"]
+	_, hasNew := columns["model_allowlist"]
+	switch {
+	case hasOld && !hasNew:
+		_, err = db.ExecContext(ctx, `ALTER TABLE groups RENAME COLUMN models_list_config TO model_allowlist`)
+		return err
+	case hasOld && hasNew:
+		_, err = db.ExecContext(ctx, `
+			UPDATE groups
+			SET model_allowlist = models_list_config
+			WHERE (model_allowlist IS NULL OR CAST(model_allowlist AS TEXT) IN ('', '{}', 'null'))
+			  AND models_list_config IS NOT NULL
+			  AND CAST(models_list_config AS TEXT) NOT IN ('', '{}', 'null')
+		`)
+		return err
+	default:
+		return nil
+	}
 }
 
 // InitEnt 初始化 Ent ORM 客户端并返回客户端实例和底层的 *sql.DB。

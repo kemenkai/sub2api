@@ -575,6 +575,48 @@ func (_c *UsageLogCreate) SetNillableReasoningEffort(v *string) *UsageLogCreate 
 	return _c
 }
 
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (_c *UsageLogCreate) SetRequestedReasoningEffort(v string) *UsageLogCreate {
+	_c.mutation.SetRequestedReasoningEffort(v)
+	return _c
+}
+
+// SetNillableRequestedReasoningEffort sets the "requested_reasoning_effort" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableRequestedReasoningEffort(v *string) *UsageLogCreate {
+	if v != nil {
+		_c.SetRequestedReasoningEffort(*v)
+	}
+	return _c
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (_c *UsageLogCreate) SetUpstreamRequestID(v string) *UsageLogCreate {
+	_c.mutation.SetUpstreamRequestID(v)
+	return _c
+}
+
+// SetNillableUpstreamRequestID sets the "upstream_request_id" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableUpstreamRequestID(v *string) *UsageLogCreate {
+	if v != nil {
+		_c.SetUpstreamRequestID(*v)
+	}
+	return _c
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (_c *UsageLogCreate) SetNativeCompactionV2(v bool) *UsageLogCreate {
+	_c.mutation.SetNativeCompactionV2(v)
+	return _c
+}
+
+// SetNillableNativeCompactionV2 sets the "native_compaction_v2" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableNativeCompactionV2(v *bool) *UsageLogCreate {
+	if v != nil {
+		_c.SetNativeCompactionV2(*v)
+	}
+	return _c
+}
+
 // SetBillingType sets the "billing_type" field.
 func (_c *UsageLogCreate) SetBillingType(v int8) *UsageLogCreate {
 	_c.mutation.SetBillingType(v)
@@ -945,6 +987,10 @@ func (_c *UsageLogCreate) defaults() {
 		v := usagelog.DefaultRequestType
 		_c.mutation.SetRequestType(v)
 	}
+	if _, ok := _c.mutation.NativeCompactionV2(); !ok {
+		v := usagelog.DefaultNativeCompactionV2
+		_c.mutation.SetNativeCompactionV2(v)
+	}
 	if _, ok := _c.mutation.BillingType(); !ok {
 		v := usagelog.DefaultBillingType
 		_c.mutation.SetBillingType(v)
@@ -1112,6 +1158,19 @@ func (_c *UsageLogCreate) check() error {
 		if err := usagelog.ReasoningEffortValidator(v); err != nil {
 			return &ValidationError{Name: "reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.reasoning_effort": %w`, err)}
 		}
+	}
+	if v, ok := _c.mutation.RequestedReasoningEffort(); ok {
+		if err := usagelog.RequestedReasoningEffortValidator(v); err != nil {
+			return &ValidationError{Name: "requested_reasoning_effort", err: fmt.Errorf(`ent: validator failed for field "UsageLog.requested_reasoning_effort": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.UpstreamRequestID(); ok {
+		if err := usagelog.UpstreamRequestIDValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_request_id", err: fmt.Errorf(`ent: validator failed for field "UsageLog.upstream_request_id": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.NativeCompactionV2(); !ok {
+		return &ValidationError{Name: "native_compaction_v2", err: errors.New(`ent: missing required field "UsageLog.native_compaction_v2"`)}
 	}
 	if _, ok := _c.mutation.BillingType(); !ok {
 		return &ValidationError{Name: "billing_type", err: errors.New(`ent: missing required field "UsageLog.billing_type"`)}
@@ -1349,6 +1408,18 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ReasoningEffort(); ok {
 		_spec.SetField(usagelog.FieldReasoningEffort, field.TypeString, value)
 		_node.ReasoningEffort = &value
+	}
+	if value, ok := _c.mutation.RequestedReasoningEffort(); ok {
+		_spec.SetField(usagelog.FieldRequestedReasoningEffort, field.TypeString, value)
+		_node.RequestedReasoningEffort = &value
+	}
+	if value, ok := _c.mutation.UpstreamRequestID(); ok {
+		_spec.SetField(usagelog.FieldUpstreamRequestID, field.TypeString, value)
+		_node.UpstreamRequestID = &value
+	}
+	if value, ok := _c.mutation.NativeCompactionV2(); ok {
+		_spec.SetField(usagelog.FieldNativeCompactionV2, field.TypeBool, value)
+		_node.NativeCompactionV2 = value
 	}
 	if value, ok := _c.mutation.BillingType(); ok {
 		_spec.SetField(usagelog.FieldBillingType, field.TypeInt8, value)
@@ -2284,6 +2355,54 @@ func (u *UsageLogUpsert) UpdateReasoningEffort() *UsageLogUpsert {
 // ClearReasoningEffort clears the value of the "reasoning_effort" field.
 func (u *UsageLogUpsert) ClearReasoningEffort() *UsageLogUpsert {
 	u.SetNull(usagelog.FieldReasoningEffort)
+	return u
+}
+
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (u *UsageLogUpsert) SetRequestedReasoningEffort(v string) *UsageLogUpsert {
+	u.Set(usagelog.FieldRequestedReasoningEffort, v)
+	return u
+}
+
+// UpdateRequestedReasoningEffort sets the "requested_reasoning_effort" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateRequestedReasoningEffort() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldRequestedReasoningEffort)
+	return u
+}
+
+// ClearRequestedReasoningEffort clears the value of the "requested_reasoning_effort" field.
+func (u *UsageLogUpsert) ClearRequestedReasoningEffort() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldRequestedReasoningEffort)
+	return u
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (u *UsageLogUpsert) SetUpstreamRequestID(v string) *UsageLogUpsert {
+	u.Set(usagelog.FieldUpstreamRequestID, v)
+	return u
+}
+
+// UpdateUpstreamRequestID sets the "upstream_request_id" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateUpstreamRequestID() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldUpstreamRequestID)
+	return u
+}
+
+// ClearUpstreamRequestID clears the value of the "upstream_request_id" field.
+func (u *UsageLogUpsert) ClearUpstreamRequestID() *UsageLogUpsert {
+	u.SetNull(usagelog.FieldUpstreamRequestID)
+	return u
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (u *UsageLogUpsert) SetNativeCompactionV2(v bool) *UsageLogUpsert {
+	u.Set(usagelog.FieldNativeCompactionV2, v)
+	return u
+}
+
+// UpdateNativeCompactionV2 sets the "native_compaction_v2" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateNativeCompactionV2() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldNativeCompactionV2)
 	return u
 }
 
@@ -3477,6 +3596,62 @@ func (u *UsageLogUpsertOne) UpdateReasoningEffort() *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) ClearReasoningEffort() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearReasoningEffort()
+	})
+}
+
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (u *UsageLogUpsertOne) SetRequestedReasoningEffort(v string) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetRequestedReasoningEffort(v)
+	})
+}
+
+// UpdateRequestedReasoningEffort sets the "requested_reasoning_effort" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateRequestedReasoningEffort() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateRequestedReasoningEffort()
+	})
+}
+
+// ClearRequestedReasoningEffort clears the value of the "requested_reasoning_effort" field.
+func (u *UsageLogUpsertOne) ClearRequestedReasoningEffort() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearRequestedReasoningEffort()
+	})
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (u *UsageLogUpsertOne) SetUpstreamRequestID(v string) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetUpstreamRequestID(v)
+	})
+}
+
+// UpdateUpstreamRequestID sets the "upstream_request_id" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateUpstreamRequestID() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateUpstreamRequestID()
+	})
+}
+
+// ClearUpstreamRequestID clears the value of the "upstream_request_id" field.
+func (u *UsageLogUpsertOne) ClearUpstreamRequestID() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearUpstreamRequestID()
+	})
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (u *UsageLogUpsertOne) SetNativeCompactionV2(v bool) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetNativeCompactionV2(v)
+	})
+}
+
+// UpdateNativeCompactionV2 sets the "native_compaction_v2" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateNativeCompactionV2() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateNativeCompactionV2()
 	})
 }
 
@@ -4885,6 +5060,62 @@ func (u *UsageLogUpsertBulk) UpdateReasoningEffort() *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) ClearReasoningEffort() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.ClearReasoningEffort()
+	})
+}
+
+// SetRequestedReasoningEffort sets the "requested_reasoning_effort" field.
+func (u *UsageLogUpsertBulk) SetRequestedReasoningEffort(v string) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetRequestedReasoningEffort(v)
+	})
+}
+
+// UpdateRequestedReasoningEffort sets the "requested_reasoning_effort" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateRequestedReasoningEffort() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateRequestedReasoningEffort()
+	})
+}
+
+// ClearRequestedReasoningEffort clears the value of the "requested_reasoning_effort" field.
+func (u *UsageLogUpsertBulk) ClearRequestedReasoningEffort() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearRequestedReasoningEffort()
+	})
+}
+
+// SetUpstreamRequestID sets the "upstream_request_id" field.
+func (u *UsageLogUpsertBulk) SetUpstreamRequestID(v string) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetUpstreamRequestID(v)
+	})
+}
+
+// UpdateUpstreamRequestID sets the "upstream_request_id" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateUpstreamRequestID() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateUpstreamRequestID()
+	})
+}
+
+// ClearUpstreamRequestID clears the value of the "upstream_request_id" field.
+func (u *UsageLogUpsertBulk) ClearUpstreamRequestID() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.ClearUpstreamRequestID()
+	})
+}
+
+// SetNativeCompactionV2 sets the "native_compaction_v2" field.
+func (u *UsageLogUpsertBulk) SetNativeCompactionV2(v bool) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetNativeCompactionV2(v)
+	})
+}
+
+// UpdateNativeCompactionV2 sets the "native_compaction_v2" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateNativeCompactionV2() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateNativeCompactionV2()
 	})
 }
 

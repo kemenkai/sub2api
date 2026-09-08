@@ -3,16 +3,15 @@ package repository
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 const (
-	redeemRateLimitKeyPrefix = "redeem:ratelimit:"
+	redeemRateLimitKeyPrefix = "redeem:ratelimit:v2:"
 	redeemLockKeyPrefix      = "redeem:lock:"
-	redeemRateLimitDuration  = 24 * time.Hour
+	redeemRateLimitWindow    = 10 * time.Minute
 )
 
 // redeemRateLimitKey generates the cache key for redeem attempt rate limiting.
@@ -27,7 +26,6 @@ func redeemLockKey(code string) string {
 
 type redeemCache struct {
 	store *memoryStore
-	mu    sync.Mutex // 序列化限流计数器的读-改-写
 }
 
 func NewRedeemCache(store *memoryStore) service.RedeemCache {
@@ -39,13 +37,11 @@ func (c *redeemCache) GetRedeemAttemptCount(ctx context.Context, userID int64) (
 	return int(c.store.GetInt(key)), nil
 }
 
+// IncrementRedeemAttemptCount 固定窗口计数：仅在计数器新建（或缺失 TTL）时设置窗口，
+// 后续递增不再刷新过期时间（对应上游 INCR + 条件 PEXPIRE 的 Lua 脚本语义）。
 func (c *redeemCache) IncrementRedeemAttemptCount(ctx context.Context, userID int64) error {
 	key := redeemRateLimitKey(userID)
-	// 对应原 Pipeline(INCR + EXPIRE)：每次都刷新 TTL
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	count := c.store.GetInt(key) + 1
-	c.store.Set(key, itoa64(count), redeemRateLimitDuration)
+	c.store.IncrWithTTL(key, redeemRateLimitWindow)
 	return nil
 }
 

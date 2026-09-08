@@ -98,6 +98,12 @@ const (
 	FieldServiceTier = "service_tier"
 	// FieldReasoningEffort holds the string denoting the reasoning_effort field in the database.
 	FieldReasoningEffort = "reasoning_effort"
+	// FieldRequestedReasoningEffort holds the string denoting the requested_reasoning_effort field in the database.
+	FieldRequestedReasoningEffort = "requested_reasoning_effort"
+	// FieldUpstreamRequestID holds the string denoting the upstream_request_id field in the database.
+	FieldUpstreamRequestID = "upstream_request_id"
+	// FieldNativeCompactionV2 holds the string denoting the native_compaction_v2 field in the database.
+	FieldNativeCompactionV2 = "native_compaction_v2"
 	// FieldBillingType holds the string denoting the billing_type field in the database.
 	FieldBillingType = "billing_type"
 	// FieldStream holds the string denoting the stream field in the database.
@@ -226,6 +232,9 @@ var Columns = []string{
 	FieldRequestType,
 	FieldServiceTier,
 	FieldReasoningEffort,
+	FieldRequestedReasoningEffort,
+	FieldUpstreamRequestID,
+	FieldNativeCompactionV2,
 	FieldBillingType,
 	FieldStream,
 	FieldDurationMs,
@@ -322,6 +331,12 @@ var (
 	ServiceTierValidator func(string) error
 	// ReasoningEffortValidator is a validator for the "reasoning_effort" field. It is called by the builders before save.
 	ReasoningEffortValidator func(string) error
+	// RequestedReasoningEffortValidator is a validator for the "requested_reasoning_effort" field. It is called by the builders before save.
+	RequestedReasoningEffortValidator func(string) error
+	// UpstreamRequestIDValidator is a validator for the "upstream_request_id" field. It is called by the builders before save.
+	UpstreamRequestIDValidator func(string) error
+	// DefaultNativeCompactionV2 holds the default value on creation for the "native_compaction_v2" field.
+	DefaultNativeCompactionV2 bool
 	// DefaultBillingType holds the default value on creation for the "billing_type" field.
 	DefaultBillingType int8
 	// DefaultStream holds the default value on creation for the "stream" field.
@@ -566,6 +581,21 @@ func ByServiceTier(opts ...sql.OrderTermOption) OrderOption {
 // ByReasoningEffort orders the results by the reasoning_effort field.
 func ByReasoningEffort(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldReasoningEffort, opts...).ToFunc()
+}
+
+// ByRequestedReasoningEffort orders the results by the requested_reasoning_effort field.
+func ByRequestedReasoningEffort(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRequestedReasoningEffort, opts...).ToFunc()
+}
+
+// ByUpstreamRequestID orders the results by the upstream_request_id field.
+func ByUpstreamRequestID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUpstreamRequestID, opts...).ToFunc()
+}
+
+// ByNativeCompactionV2 orders the results by the native_compaction_v2 field.
+func ByNativeCompactionV2(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldNativeCompactionV2, opts...).ToFunc()
 }
 
 // ByBillingType orders the results by the billing_type field.

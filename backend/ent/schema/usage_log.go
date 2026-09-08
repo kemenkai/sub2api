@@ -148,6 +148,12 @@ func (UsageLog) Fields() []ent.Field {
 		// service_tier: OpenAI service tier 快照，来自原 PG 迁移 070
 		field.String("service_tier").MaxLen(16).Optional().Nillable(),
 		field.String("reasoning_effort").MaxLen(20).Optional().Nillable(),
+		// requested_reasoning_effort: 客户端原始请求的推理强度（分组策略改写/模型族映射前），来自原 PG 迁移 231
+		field.String("requested_reasoning_effort").MaxLen(20).Optional().Nillable(),
+		// upstream_request_id: 直接上游在响应头中声明的请求标识，来自原 PG 迁移 232
+		field.String("upstream_request_id").MaxLen(128).Optional().Nillable(),
+		// native_compaction_v2: 运行时识别为 OpenAI 原生 remote compaction v2 的请求，来自原 PG 迁移 231
+		field.Bool("native_compaction_v2").Default(false),
 
 		// 其他字段
 		field.Int8("billing_type").
@@ -258,6 +264,8 @@ func (UsageLog) Indexes() []ent.Index {
 		index.Fields("model"),
 		index.Fields("requested_model"),
 		index.Fields("request_id"),
+		// 上游请求标识检索（线上由 SQL 迁移 233 创建 upstream_request_id IS NOT NULL 的部分索引）
+		index.Fields("upstream_request_id"),
 		// 复合索引用于时间范围查询
 		index.Fields("user_id", "created_at"),
 		index.Fields("api_key_id", "created_at"),

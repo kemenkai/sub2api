@@ -238,7 +238,7 @@ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyI
 			AND (
 				(json_type(extra, '$.upstream_billing_probe') IS NOT NULL
 					AND json_type(extra, '$.upstream_billing_probe') <> 'null')
-				OR (platform IN ('openai', 'anthropic')
+				OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`)
 					AND json_type(extra, '$.ollama_cloud_usage_snapshot') IS NOT NULL
 					AND json_type(extra, '$.ollama_cloud_usage_snapshot') <> 'null')
 			)

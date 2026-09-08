@@ -57,9 +57,10 @@ git diff main origin/main --name-only | grep "^backend/migrations/"
 
 如果上游新增了迁移文件（`backend/migrations/NNN_xxx.sql`），逐个打开看内容：
 - **新增表**：把最终形态的 `CREATE TABLE`（SQLite 方言）加进 `backend/internal/repository/schema_bootstrap.go` 的基线 DDL。
-- **ALTER TABLE 加列**：如果表是 ent 管理的（`backend/ent/schema/*.go` 有对应文件），把字段加进 ent schema 并运行 `cd backend && go generate ./ent`；如果是原生 SQL 管理的表，改 `schema_bootstrap.go` 里对应的 `CREATE TABLE IF NOT EXISTS` 语句。**注意**：对已在运行的旧库，`CREATE TABLE IF NOT EXISTS` 不会补列——需要在 `backend/internal/repository/ent.go` 的 `repairSQLiteData` 里加幂等的补列逻辑（用 `PRAGMA table_info` 判断后再 ALTER TABLE ADD COLUMN）。
+- **ALTER TABLE 加列**：如果表是 ent 管理的（`backend/ent/schema/*.go` 有对应文件），把字段加进 ent schema 并运行 `cd backend && go generate ./ent`；**NOT NULL 的 JSON 列必须同时加 DB 级默认值**（`.Annotations(entsql.DefaultExprs(map[string]string{dialect.SQLite: "'{}'", dialect.Postgres: "'{}'::jsonb"}))`），否则 ent 在 SQLite 上会整表重建、复制存量行时因 NOT NULL 失败；如果是原生 SQL 管理的表，改 `schema_bootstrap.go` 里对应的 `CREATE TABLE IF NOT EXISTS` 语句。**注意**：对已在运行的旧库，`CREATE TABLE IF NOT EXISTS` 不会补列——需要在 `backend/internal/repository/ent.go` 的 `repairSQLiteData` 里加幂等的补列逻辑（用 `PRAGMA table_info` 判断后再 ALTER TABLE ADD COLUMN）。
 - **新增/修改触发器（TRIGGER）**：上游触发器在 SQLite 下不存在，必须在 Go 层实现等价逻辑（参考已有的移植：api_key_repo.go / user_repo.go / group_repo.go 里的 auth 缓存失效、usage_log_repo_insert.go 里的用量水位失效）。
 - **种子数据 INSERT**：把种子移植到 `seedSQLiteData`（schema_bootstrap.go），保持幂等（INSERT OR IGNORE / ON CONFLICT DO NOTHING）。
+- **RENAME COLUMN（ent 管理的表）**：ent 整表重建时会丢弃 schema 里不存在的旧列，必须在 `migrateSQLite` 调用 `client.Schema.Create` **之前**用 `ALTER TABLE ... RENAME COLUMN` 改名（参考 `migrateSQLiteGroupModelAllowlist`），事后回填来不及。
 
 ```bash
 # 2.3 编译（必须通过）
@@ -131,6 +132,8 @@ git push fork sqlite-local
 ## 6. 排错指引
 
 - **运行时报 `no such column: xxx`**：上游迁移加的列没进 ent schema。按第 2.2 节处理，并参考提交 `8e04624` 的做法。
+- **启动报 `ent schema migrate: ... copy rows from old table ... constraint failed: NOT NULL`**：上游给 ent 表加了 NOT NULL 且无 DB 默认值的列（多为 JSON 列）。按第 2.2 节给该字段加 `entsql.DefaultExprs` 默认值；列改名则要在 ent 迁移前先 RENAME。
+- **合并后先在库副本上试跑再部署**：`sqlite3 data/sub2api.db ".backup '/tmp/x/data/sub2api.db'"` 复制一份，拷贝 config.yaml/.installed 后用新二进制在另一端口启动，确认 `/health` 正常且 `PRAGMA table_info` 能看到新列、行数不变。
 - **CAS/身份校验类更新静默失败（如探针报 IDENTITY_CHANGED）**：检查 JSON 比较是否踩了 BLOB/TEXT 或键序的坑（第 4 节最后两行），参考提交 `c287b3f` 和 `59e5956`。
 - **sqlmock 测试大量失败**：先确认是实现错了还是断言过期。本分支的实现以 SQLite 方言为准，多数情况是更新测试断言。
 - **页面正常但某功能无数据**：先查库确认有数据（`python3 -c "import sqlite3; ..."`），没有数据多半是"还没真实调用"，不是 bug。

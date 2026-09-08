@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS channel_model_pricing (
     input_price        NUMERIC,
     output_price       NUMERIC,
     cache_write_price  NUMERIC,
+    cache_write_1h_price NUMERIC,
     cache_read_price   NUMERIC,
     image_output_price NUMERIC,
     billing_mode       TEXT NOT NULL DEFAULT 'token',
@@ -85,10 +86,12 @@ CREATE TABLE IF NOT EXISTS channel_model_pricing (
     time_pricing       TEXT,
     fast_multiplier    NUMERIC,
     flex_multiplier    NUMERIC,
+    max_reasoning_effort_multiplier NUMERIC,
     created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CHECK (fast_multiplier IS NULL OR fast_multiplier > 0),
-    CHECK (flex_multiplier IS NULL OR flex_multiplier > 0)
+    CHECK (flex_multiplier IS NULL OR flex_multiplier > 0),
+    CHECK (max_reasoning_effort_multiplier IS NULL OR max_reasoning_effort_multiplier > 0)
 );
 CREATE INDEX IF NOT EXISTS idx_channel_model_pricing_channel_id ON channel_model_pricing (channel_id);
 CREATE INDEX IF NOT EXISTS idx_channel_model_pricing_platform ON channel_model_pricing (platform);
@@ -102,6 +105,7 @@ CREATE TABLE IF NOT EXISTS channel_pricing_intervals (
     input_price            NUMERIC,
     output_price           NUMERIC,
     cache_write_price      NUMERIC,
+    cache_write_1h_price   NUMERIC,
     cache_read_price       NUMERIC,
     per_request_price      NUMERIC,
     sort_order             INTEGER NOT NULL DEFAULT 0,
@@ -139,6 +143,7 @@ CREATE TABLE IF NOT EXISTS channel_account_stats_model_pricing (
     input_price        NUMERIC,
     output_price       NUMERIC,
     cache_write_price  NUMERIC,
+    cache_write_1h_price NUMERIC,
     cache_read_price   NUMERIC,
     image_output_price NUMERIC,
     per_request_price  NUMERIC,
@@ -156,6 +161,7 @@ CREATE TABLE IF NOT EXISTS channel_account_stats_pricing_intervals (
     input_price       NUMERIC,
     output_price      NUMERIC,
     cache_write_price NUMERIC,
+    cache_write_1h_price NUMERIC,
     cache_read_price  NUMERIC,
     per_request_price NUMERIC,
     sort_order        INTEGER NOT NULL DEFAULT 0,

@@ -63,8 +63,8 @@ func (s *memoryStore) SetNX(key, val string, ttl time.Duration) bool {
 	return true
 }
 
-// IncrWithTTL 原子递增计数器并返回新值；仅当 key 为新创建时设置 TTL
-// （对应 Redis INCR + 首次 EXPIRE 的固定窗口计数语义）。
+// IncrWithTTL 原子递增计数器并返回新值；仅当 key 为新创建或缺失过期时间时设置 TTL
+// （对应 Redis INCR + 条件 PEXPIRE 的固定窗口计数语义：窗口内递增不刷新过期时间）。
 func (s *memoryStore) IncrWithTTL(key string, ttl time.Duration) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -88,7 +88,8 @@ func (s *memoryStore) IncrWithTTL(key string, ttl time.Duration) int64 {
 		// 已存在：保留原 TTL，仅更新值
 		_, exp, _ := s.c.GetWithExpiration(key)
 		if exp.IsZero() {
-			s.c.Set(key, itoa64(n), gocache.NoExpiration)
+			// 已存在但缺失 TTL：补设窗口，避免计数器永久驻留（对应 PTTL == -1 时 PEXPIRE）
+			s.c.Set(key, itoa64(n), ttl)
 		} else {
 			s.c.Set(key, itoa64(n), time.Until(exp))
 		}

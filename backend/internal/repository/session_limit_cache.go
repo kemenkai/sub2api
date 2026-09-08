@@ -107,6 +107,21 @@ func (c *sessionLimitCache) RegisterSession(_ context.Context, accountID int64, 
 	return false, nil
 }
 
+// UnregisterSession 立即移除会话注册（不等待空闲超时）
+// 请求最终失败时调用：上游从未服务该会话，继续占槽会卡住 max_sessions 受限的账号
+func (c *sessionLimitCache) UnregisterSession(_ context.Context, accountID int64, sessionUUID string) error {
+	if sessionUUID == "" {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sessions, ok := c.sessions[accountID]; ok {
+		delete(sessions, sessionUUID)
+	}
+	return nil
+}
+
 // RefreshSession 刷新会话时间戳
 func (c *sessionLimitCache) RefreshSession(_ context.Context, accountID int64, sessionUUID string, _ time.Duration) error {
 	if sessionUUID == "" {

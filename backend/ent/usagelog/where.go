@@ -265,6 +265,21 @@ func ReasoningEffort(v string) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldReasoningEffort, v))
 }
 
+// RequestedReasoningEffort applies equality check predicate on the "requested_reasoning_effort" field. It's identical to RequestedReasoningEffortEQ.
+func RequestedReasoningEffort(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldRequestedReasoningEffort, v))
+}
+
+// UpstreamRequestID applies equality check predicate on the "upstream_request_id" field. It's identical to UpstreamRequestIDEQ.
+func UpstreamRequestID(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldUpstreamRequestID, v))
+}
+
+// NativeCompactionV2 applies equality check predicate on the "native_compaction_v2" field. It's identical to NativeCompactionV2EQ.
+func NativeCompactionV2(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldNativeCompactionV2, v))
+}
+
 // BillingType applies equality check predicate on the "billing_type" field. It's identical to BillingTypeEQ.
 func BillingType(v int8) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldBillingType, v))
@@ -2328,6 +2343,166 @@ func ReasoningEffortEqualFold(v string) predicate.UsageLog {
 // ReasoningEffortContainsFold applies the ContainsFold predicate on the "reasoning_effort" field.
 func ReasoningEffortContainsFold(v string) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldContainsFold(FieldReasoningEffort, v))
+}
+
+// RequestedReasoningEffortEQ applies the EQ predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortNEQ applies the NEQ predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortNEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortIn applies the In predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldRequestedReasoningEffort, vs...))
+}
+
+// RequestedReasoningEffortNotIn applies the NotIn predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortNotIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldRequestedReasoningEffort, vs...))
+}
+
+// RequestedReasoningEffortGT applies the GT predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortGT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortGTE applies the GTE predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortGTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortLT applies the LT predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortLT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortLTE applies the LTE predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortLTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortContains applies the Contains predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortContains(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContains(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortHasPrefix applies the HasPrefix predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortHasPrefix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasPrefix(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortHasSuffix applies the HasSuffix predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortHasSuffix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasSuffix(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortIsNil applies the IsNil predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldRequestedReasoningEffort))
+}
+
+// RequestedReasoningEffortNotNil applies the NotNil predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldRequestedReasoningEffort))
+}
+
+// RequestedReasoningEffortEqualFold applies the EqualFold predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortEqualFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEqualFold(FieldRequestedReasoningEffort, v))
+}
+
+// RequestedReasoningEffortContainsFold applies the ContainsFold predicate on the "requested_reasoning_effort" field.
+func RequestedReasoningEffortContainsFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContainsFold(FieldRequestedReasoningEffort, v))
+}
+
+// UpstreamRequestIDEQ applies the EQ predicate on the "upstream_request_id" field.
+func UpstreamRequestIDEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDNEQ applies the NEQ predicate on the "upstream_request_id" field.
+func UpstreamRequestIDNEQ(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDIn applies the In predicate on the "upstream_request_id" field.
+func UpstreamRequestIDIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldUpstreamRequestID, vs...))
+}
+
+// UpstreamRequestIDNotIn applies the NotIn predicate on the "upstream_request_id" field.
+func UpstreamRequestIDNotIn(vs ...string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldUpstreamRequestID, vs...))
+}
+
+// UpstreamRequestIDGT applies the GT predicate on the "upstream_request_id" field.
+func UpstreamRequestIDGT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDGTE applies the GTE predicate on the "upstream_request_id" field.
+func UpstreamRequestIDGTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDLT applies the LT predicate on the "upstream_request_id" field.
+func UpstreamRequestIDLT(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDLTE applies the LTE predicate on the "upstream_request_id" field.
+func UpstreamRequestIDLTE(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDContains applies the Contains predicate on the "upstream_request_id" field.
+func UpstreamRequestIDContains(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContains(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDHasPrefix applies the HasPrefix predicate on the "upstream_request_id" field.
+func UpstreamRequestIDHasPrefix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasPrefix(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDHasSuffix applies the HasSuffix predicate on the "upstream_request_id" field.
+func UpstreamRequestIDHasSuffix(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldHasSuffix(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDIsNil applies the IsNil predicate on the "upstream_request_id" field.
+func UpstreamRequestIDIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldUpstreamRequestID))
+}
+
+// UpstreamRequestIDNotNil applies the NotNil predicate on the "upstream_request_id" field.
+func UpstreamRequestIDNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldUpstreamRequestID))
+}
+
+// UpstreamRequestIDEqualFold applies the EqualFold predicate on the "upstream_request_id" field.
+func UpstreamRequestIDEqualFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEqualFold(FieldUpstreamRequestID, v))
+}
+
+// UpstreamRequestIDContainsFold applies the ContainsFold predicate on the "upstream_request_id" field.
+func UpstreamRequestIDContainsFold(v string) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldContainsFold(FieldUpstreamRequestID, v))
+}
+
+// NativeCompactionV2EQ applies the EQ predicate on the "native_compaction_v2" field.
+func NativeCompactionV2EQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldNativeCompactionV2, v))
+}
+
+// NativeCompactionV2NEQ applies the NEQ predicate on the "native_compaction_v2" field.
+func NativeCompactionV2NEQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldNativeCompactionV2, v))
 }
 
 // BillingTypeEQ applies the EQ predicate on the "billing_type" field.
