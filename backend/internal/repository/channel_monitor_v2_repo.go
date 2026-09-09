@@ -250,6 +250,13 @@ func (r *channelMonitorV2Repository) GetDimensions(ctx context.Context, filter s
 	// Time/coverage still come from the request filter; config scope (enabled platforms,
 	// group allow-list, display-model collapse) still applies.
 	catalogFilter := channelMonitorV2CatalogFilter(channelMonitorV2CommonCoverageFilter(filter, *coverage))
+	// Group info must be loaded BEFORE opening the metrics cursor: SQLite runs on a
+	// single pooled connection (MaxOpenConns=1) and an unconsumed *sql.Rows holds it,
+	// so issuing another query while rows are open self-deadlocks until ctx timeout.
+	groupInfo, err := r.loadChannelMonitorV2GroupInfo(ctx, configuredChannelMonitorV2GroupIDs(catalogFilter, cfg))
+	if err != nil {
+		return nil, err
+	}
 	where, args, _ := channelMonitorV2WhereWithRollup(catalogFilter, cfg, "m")
 	query := `SELECT m.platform, COALESCE(g.name, ''), lower(COALESCE(NULLIF(TRIM(g.platform), ''), 'unknown')), m.group_id, m.model,
 	                 SUM(m.success_requests + m.error_requests)
@@ -285,10 +292,6 @@ func (r *channelMonitorV2Repository) GetDimensions(ctx context.Context, filter s
 				modelCounts[platform+"\x00"+model] = modelValue{platform: platform, count: 0}
 			}
 		}
-	}
-	groupInfo, err := r.loadChannelMonitorV2GroupInfo(ctx, configuredChannelMonitorV2GroupIDs(catalogFilter, cfg))
-	if err != nil {
-		return nil, err
 	}
 	for groupID, info := range groupInfo {
 		groupCounts[groupID] = groupValue{name: info.name, platform: info.platform, count: 0}
